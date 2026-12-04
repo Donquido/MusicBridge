@@ -1,0 +1,41 @@
+import json
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+logger = logging.getLogger("musicbridge")
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "timestamp": self.formatTime(record),
+            "level": record.levelname,
+            "event": record.msg,
+        }
+        if hasattr(record, "status_code"):
+            entry["status_code"] = record.status_code
+        return json.dumps(entry)
+
+
+@contextmanager
+def application_logging(level: str) -> Iterator[None]:
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    access_logger = logging.getLogger("uvicorn.access")
+    previous_level, previous_propagation = logger.level, logger.propagate
+    access_disabled = access_logger.disabled
+
+    logger.addHandler(handler)
+    logger.setLevel(level)
+    logger.propagate = False
+    # Uvicorn access logs can include secrets in request URLs.
+    access_logger.disabled = True
+    try:
+        yield
+    finally:
+        access_logger.disabled = access_disabled
+        logger.propagate = previous_propagation
+        logger.setLevel(previous_level)
+        logger.removeHandler(handler)
+        handler.close()

@@ -1,0 +1,25 @@
+[project]
+name = "musicbridge-backend"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi>=0.135,<1",
+    "pydantic-settings>=2.13,<3",
+    "uvicorn>=0.41,<1",
+]
+
+[dependency-groups]
+dev = ["httpx2", "pytest>=9,<10", "ruff>=0.15,<1"]
+
+[build-system]
+requires = ["hatchling==1.29.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+extend-select = ["I"]
