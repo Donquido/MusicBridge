@@ -8,8 +8,13 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.utils import is_body_allowed_for_status_code
 from starlette.exceptions import HTTPException
 
+from app.api.connections import router as connections_router
+from app.api.errors import ApiError
 from app.config import Settings
+from app.database.credentials import CredentialError
+from app.database.engine import create_database_engine
 from app.logging_config import application_logging, logger
+from app.providers import yandex
 
 
 def error_response(
@@ -32,18 +37,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = settings if settings is not None else Settings()
+        engine = create_database_engine()
+        app.state.database_engine = engine
         with application_logging(app.state.settings.log_level):
             logger.info("application_started")
             try:
                 yield
             finally:
+                engine.dispose()
                 logger.info("application_stopped")
 
     app = FastAPI(title="MusicBridge", lifespan=lifespan)
+    app.include_router(connections_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> Response:
-        return error_response(exc.status_code, "http_error", exc.headers)
+        code = exc.code if isinstance(exc, ApiError) else "http_error"
+        return error_response(exc.status_code, code, exc.headers)
+
+    @app.exception_handler(yandex.InvalidTokenError)
+    async def invalid_yandex_token(
+        _request: Request, _exc: yandex.InvalidTokenError
+    ) -> Response:
+        return error_response(401, "yandex_invalid_token")
+
+    @app.exception_handler(yandex.ProviderTimeoutError)
+    async def yandex_timeout(
+        _request: Request, _exc: yandex.ProviderTimeoutError
+    ) -> Response:
+        return error_response(504, "yandex_timeout")
+
+    @app.exception_handler(yandex.ProviderError)
+    async def yandex_error(_request: Request, _exc: yandex.ProviderError) -> Response:
+        return error_response(502, "yandex_unavailable")
+
+    @app.exception_handler(CredentialError)
+    async def credentials_error(_request: Request, _exc: CredentialError) -> Response:
+        return error_response(503, "credentials_unavailable")
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(
