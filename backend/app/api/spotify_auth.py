@@ -1,8 +1,11 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 from time import monotonic, time
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
 from pydantic import ValidationError
@@ -137,76 +140,100 @@ def _load_tokens(connection: Connection) -> Tokens:
         raise CredentialError("Invalid saved Spotify credentials") from None
 
 
-def _store_refreshed_tokens(
-    request: Request, connection_id: int, tokens: Tokens, ciphertext: bytes
-) -> None:
-    # A disconnect or a new login during the request takes precedence.
-    with Session(request.app.state.database_engine) as session, session.begin():
-        saved_id = session.scalar(
-            update(Connection)
-            .where(
-                Connection.id == connection_id,
-                Connection.encrypted_credentials == ciphertext,
-            )
-            .values(
-                encrypted_credentials=encrypt_credentials(
-                    tokens.model_dump_json().encode()
+class SpotifyReadSession:
+    def __init__(
+        self, request: Request, client: SpotifyClient, connection: Connection
+    ) -> None:
+        self.request = request
+        self.client = client
+        self.connection_id = connection.id
+        self.account_id = connection.external_user_id
+        self.tokens = _load_tokens(connection)
+        self.ciphertext = connection.encrypted_credentials
+
+    def _checked_profile(self, access_token: str) -> Account:
+        account = self.client.profile(access_token)
+        if account.account_id != self.account_id:
+            raise ReauthorizationRequired
+        return account
+
+    def _save(self, tokens: Tokens) -> None:
+        new_ciphertext = encrypt_credentials(tokens.model_dump_json().encode())
+        # A disconnect or a new login during the request takes precedence.
+        with (
+            Session(self.request.app.state.database_engine) as session,
+            session.begin(),
+        ):
+            saved_id = session.scalar(
+                update(Connection)
+                .where(
+                    Connection.id == self.connection_id,
+                    Connection.encrypted_credentials == self.ciphertext,
                 )
+                .values(encrypted_credentials=new_ciphertext)
+                .returning(Connection.id)
             )
-            .returning(Connection.id)
+            if saved_id is None:
+                raise ApiError(409, "connection_changed")
+        self.tokens = tokens
+        self.ciphertext = new_ciphertext
+
+    def _refresh_profile(self) -> Account:
+        tokens = self.client.refresh(self.tokens)
+        try:
+            account = self.client.profile(tokens.access_token)
+        except SpotifyError:
+            # Keep a rotated refresh token even if Spotify's profile endpoint fails.
+            self._save(tokens)
+            raise
+        if account.account_id != self.account_id:
+            raise ReauthorizationRequired
+        self._save(tokens)
+        return account
+
+    def profile(self) -> Account:
+        if self.tokens.expires_at > time():
+            try:
+                return self._checked_profile(self.tokens.access_token)
+            except AccessTokenRejected:
+                pass
+        return self._refresh_profile()
+
+    def get(self, path: str, params: dict[str, str]) -> httpx.Response:
+        if self.tokens.expires_at > time():
+            try:
+                return self.client.api_request(
+                    "GET", path, self.tokens.access_token, params=params
+                )
+            except AccessTokenRejected:
+                pass
+        self._refresh_profile()
+        return self.client.api_request(
+            "GET", path, self.tokens.access_token, params=params
         )
-        if saved_id is None:
-            raise ApiError(409, "connection_changed")
 
 
-def _refresh_profile(
-    request: Request,
-    client: SpotifyClient,
-    connection_id: int,
-    tokens: Tokens,
-    ciphertext: bytes,
-    account_id: str,
-) -> Account:
-    tokens = client.refresh(tokens)
-    try:
-        account = client.profile(tokens.access_token)
-    except SpotifyError:
-        # Keep a rotated refresh token even if Spotify's profile endpoint fails.
-        _store_refreshed_tokens(request, connection_id, tokens, ciphertext)
-        raise
-    if account.account_id != account_id:
-        raise ReauthorizationRequired
-    _store_refreshed_tokens(request, connection_id, tokens, ciphertext)
-    return account
-
-
-@router.get("/api/connections/{connection_id}/profile")
-def spotify_profile(connection_id: int, request: Request) -> ConnectionInfo:
+@contextmanager
+def spotify_read_session(
+    connection_id: int, request: Request
+) -> Iterator[SpotifyReadSession]:
     client = _spotify(request)
     with request.app.state.spotify_authorization.refresh_lock:
         with Session(request.app.state.database_engine) as session:
             connection = active_connection(session, connection_id)
             if connection.provider != PROVIDER:
                 raise ApiError(404, "profile_not_available")
-            tokens = _load_tokens(connection)
-            ciphertext = connection.encrypted_credentials
-            account_id = connection.external_user_id
+            reader = SpotifyReadSession(request, client, connection)
+        yield reader
 
-        account = None
-        if tokens.expires_at > time():
-            try:
-                account = client.profile(tokens.access_token)
-            except AccessTokenRejected:
-                pass
-        if account is None:
-            account = _refresh_profile(
-                request, client, connection_id, tokens, ciphertext, account_id
-            )
-        if account.account_id != account_id:
-            raise ReauthorizationRequired
-        return ConnectionInfo(
-            id=connection_id,
-            provider=PROVIDER,
-            external_user_id=account_id,
-            display_name=account.display_name,
-        )
+
+@router.get("/api/connections/{connection_id}/profile")
+def spotify_profile(connection_id: int, request: Request) -> ConnectionInfo:
+    with spotify_read_session(connection_id, request) as reader:
+        account = reader.profile()
+    return ConnectionInfo(
+        id=connection_id,
+        provider=PROVIDER,
+        external_user_id=account.account_id,
+        display_name=account.display_name,
+    )

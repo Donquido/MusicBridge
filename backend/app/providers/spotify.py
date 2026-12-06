@@ -52,8 +52,8 @@ class SpotifyError(Exception):
 
 
 class ReauthorizationRequired(SpotifyError):
-    def __init__(self) -> None:
-        super().__init__(401, "spotify_reauthorize")
+    def __init__(self, *, upstream_status: int | None = None) -> None:
+        super().__init__(401, "spotify_reauthorize", upstream_status=upstream_status)
 
 
 class AccessTokenRejected(ReauthorizationRequired):
@@ -246,9 +246,9 @@ class SpotifyClient:
     ) -> SpotifyError:
         status = response.status_code
         if oauth and status == 400 and _error_body(response) == "invalid_grant":
-            return ReauthorizationRequired()
+            return ReauthorizationRequired(upstream_status=status)
         if not oauth and status == 401:
-            return AccessTokenRejected()
+            return AccessTokenRejected(upstream_status=status)
         if status == 429:
             error = _error_body(response)
             quota_exceeded = (

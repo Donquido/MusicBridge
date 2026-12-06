@@ -58,6 +58,37 @@ uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.
 
 `HTTP_TIMEOUT` задаёт таймаут HTTPX в секундах, `HTTP_MAX_RETRIES` — количество дополнительных попыток для безопасных запросов чтения. По умолчанию это 30 секунд и 3 повтора. При обычном `429` повторы учитывают `Retry-After`. Если ждать нужно больше 5 секунд или бюджет повторов исчерпан, API возвращает `spotify_rate_limited` и заголовок `Retry-After`. Исчерпание квоты возвращает `spotify_quota_exceeded` сразу. Для операций записи и обмена OAuth-токенов автоматические повторы отключены.
 
+### Ручная проверка чтения и ISRC
+
+Из `backend/` перезапустите API с текущим `.env` и прежним `ENCRYPTION_KEY`. Если запускаете новую установку, сначала примените миграцию из раздела «Хранение данных».
+
+```sh
+uv sync --locked
+uv run --locked --env-file ../.env python -m app
+```
+
+1. Откройте [Swagger](http://127.0.0.1:8080/docs) и проверьте `GET /health` и `GET /api/connections`. Возьмите числовой `id` каждой строки по полю `provider`. В примере ниже `1` — Яндекс Музыка, `2` — Spotify. Если подключений ещё нет, воспользуйтесь инструкциями выше.
+2. Проверьте `GET /api/connections/1/collections` и `GET /api/connections/2/profile` с вашими ID. Сверьте коллекции и имя профиля с тем, что видите в сервисах. При истёкшем access token профиль использует автоматическое обновление. Если видите `spotify_reauthorize`, повторите OAuth.
+3. Вызовите в Swagger `GET /api/diagnostics/read-probe` или выполните команду ниже. Для первого прогона можно указать `sample_size=5` и `search_limit=3`. Для замера ISRC используйте 50–100 исходных треков и 20–50 поисковых примеров. `yandex_collection_id=liked_tracks` берёт лайки. Для пользовательского плейлиста передайте его `id` из списка коллекций Яндекса.
+4. Чтобы проверить чтение приватного плейлиста Spotify, повторите запрос с `spotify_playlist_id`. Возьмите ID уже существующего собственного приватного плейлиста из `spotify.private_playlists_first_page` или из URL после `/playlist/` до знака `?`. В `playlist_preview` будут первые пять позиций или меньше, если плейлист короче.
+
+```sh
+curl -fsS --get 'http://127.0.0.1:8080/api/diagnostics/read-probe' \
+  --data 'yandex_connection_id=1' \
+  --data 'spotify_connection_id=2' \
+  --data 'yandex_collection_id=liked_tracks' \
+  --data 'sample_size=50' \
+  --data 'search_limit=20'
+```
+
+Как читать ответ:
+
+- `yandex.library_version` фиксирует версию библиотеки. `sample_count` — фактический размер выборки уникальных ID. Сравните `isrc_in_collection` и `isrc_after_lookup`. `metadata_lookup_count` показывает, сколько треков потребовали запроса полных метаданных, а `metadata_found_count` — для скольких из них метаданные вернулись. Большой прирост указывает, что пакетная дозагрузка может дать пользу для поиска по ISRC.
+- В `spotify.searches` сравните исходный ISRC с `external_ids_isrc` кандидатов, их исполнителями и длительностью. Прототип в первую очередь проверяет треки с ISRC и переходит к поиску по названию и исполнителю, если код отсутствует или выдача по нему не дала кандидата с тем же ISRC без явных ограничений. Ссылка `url` открывает результат в Spotify. [Поиск Spotify](https://developer.spotify.com/documentation/web-api/reference/search)
+- `spotify.library_contains` показывает, сохранены ли до пяти найденных URI в библиотеке. `false` — корректный результат чтения. В `spotify.checks` видны итоговые HTTP-статусы и коды ошибок. При `spotify_rate_limited` ориентируйтесь на `retry_after`. Если `stopped=true`, отчёт частичный. [Проверка сохранённых треков](https://developer.spotify.com/documentation/web-api/reference/check-library-contains)
+
+Отчёт возвращается в JSON и не сохраняется в базе. Прототип читает обе медиатеки. При необходимости Spotify-токен обновляется обычным OAuth-запросом. У SDK Яндекса пакетный запрос `POST /tracks` читает метаданные. Результаты реального замера заполненности ISRC пока не получены. Тесты на моках проверяют обе формы ответа Яндекса, выдачу по ISRC с полем `external_ids.isrc` и без него, текстовый поиск, чтение приватного плейлиста и проверку сохранённых треков.
+
 Команды сборки и проверок из `backend/`.
 
 ```sh
