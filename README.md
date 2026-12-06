@@ -56,6 +56,8 @@ uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.
 - `DELETE /api/connections/{id}` локально удаляет оба токена и сведения профиля Spotify.
 - При `spotify_reauthorize` снова откройте ссылку авторизации.
 
+`HTTP_TIMEOUT` задаёт таймаут HTTPX в секундах, `HTTP_MAX_RETRIES` — количество дополнительных попыток для безопасных запросов чтения. По умолчанию это 30 секунд и 3 повтора. При обычном `429` повторы учитывают `Retry-After`. Если ждать нужно больше 5 секунд или бюджет повторов исчерпан, API возвращает `spotify_rate_limited` и заголовок `Retry-After`. Исчерпание квоты возвращает `spotify_quota_exceeded` сразу. Для операций записи и обмена OAuth-токенов автоматические повторы отключены.
+
 Команды сборки и проверок из `backend/`.
 
 ```sh

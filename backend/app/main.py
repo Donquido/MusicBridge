@@ -43,11 +43,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = config
         engine = create_database_engine()
         app.state.database_engine = engine
-        with httpx.Client(timeout=10) as http, application_logging(config.log_level):
+        with (
+            httpx.Client(timeout=config.http_timeout) as http,
+            application_logging(config.log_level),
+        ):
             app.state.spotify_authorization = SpotifyAuthorization()
             app.state.spotify_client = (
                 spotify.SpotifyClient(
-                    config.spotify_client_id, config.spotify_callback_url, http
+                    config.spotify_client_id,
+                    config.spotify_callback_url,
+                    http,
+                    max_retries=config.http_max_retries,
                 )
                 if config.spotify_client_id
                 else None
@@ -86,7 +92,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(spotify.SpotifyError)
     async def spotify_error(_request: Request, exc: spotify.SpotifyError) -> Response:
-        return error_response(exc.status_code, exc.code)
+        headers = (
+            {"Retry-After": str(exc.retry_after)}
+            if exc.retry_after is not None
+            else None
+        )
+        return error_response(exc.status_code, exc.code, headers)
 
     @app.exception_handler(CredentialError)
     async def credentials_error(_request: Request, _exc: CredentialError) -> Response:

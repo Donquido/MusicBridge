@@ -365,3 +365,44 @@ def test_profile_uses_persisted_tokens_after_restart(
         response = restarted.get(f"/api/connections/{connection_id}/profile")
     assert response.status_code == 200
     assert upstream.call_args.args[0].headers["authorization"] == f"Bearer {ACCESS}"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_code"),
+    [
+        ({"error": {"reason": "QUOTA_EXCEEDED"}}, "spotify_quota_exceeded"),
+        ({"error": {"message": "Temporary limit"}}, "spotify_rate_limited"),
+    ],
+)
+def test_profile_reports_retry_after_to_api_caller(
+    api: TestClient, upstream: Mock, payload: dict[str, object], expected_code: str
+) -> None:
+    connection_id = connect(api, upstream)
+    upstream.reset_mock(side_effect=True)
+    upstream.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "120"}, json=payload)
+    ]
+    response = api.get(f"/api/connections/{connection_id}/profile")
+    assert response.status_code == 429
+    assert response.json() == {"error": {"code": expected_code}}
+    assert response.headers["retry-after"] == "120"
+    upstream.assert_called_once()
+
+
+def test_profile_uses_timeout_and_retry_budget_from_environment(
+    api: TestClient, upstream: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection_id = connect(api, upstream)
+    upstream.reset_mock(side_effect=True)
+    upstream.side_effect = [httpx.Response(503)]
+    monkeypatch.setenv("HTTP_TIMEOUT", "7.5")
+    monkeypatch.setenv("HTTP_MAX_RETRIES", "0")
+
+    with TestClient(create_app()) as configured:
+        response = configured.get(f"/api/connections/{connection_id}/profile")
+
+    assert response.status_code == 502
+    assert response.json() == {"error": {"code": "spotify_unavailable"}}
+    upstream.assert_called_once()
+    request = upstream.call_args.args[0]
+    assert request.extensions["timeout"]["read"] == 7.5

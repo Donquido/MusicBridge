@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     app_port: int = Field(ge=1, le=65535)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
+    http_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
+    http_max_retries: int = Field(default=3, ge=0)
+
     spotify_client_id: str = ""
     spotify_redirect_uri: str = ""
 

@@ -1,6 +1,6 @@
 from base64 import urlsafe_b64encode
 from hashlib import sha256
-from time import time
+from time import sleep, time
 from urllib.parse import urlencode
 
 import httpx
@@ -16,14 +16,39 @@ SCOPES = (
 CALLBACK_PATH = "/api/auth/spotify/callback"
 AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
-PROFILE_URL = "https://api.spotify.com/v1/me"
+API_URL = "https://api.spotify.com/v1"
+PROFILE_URL = f"{API_URL}/me"
+MAX_INLINE_RATE_LIMIT_WAIT = 5
+TRANSIENT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
+AMBIGUOUS_WRITE_ERRORS = (
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+    httpx.DecodingError,
+    httpx.RemoteProtocolError,
+)
 
 
 class SpotifyError(Exception):
-    def __init__(self, status_code: int, code: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        *,
+        upstream_status: int | None = None,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(code)
         self.status_code = status_code
         self.code = code
+        self.upstream_status = upstream_status
+        self.retry_after = retry_after
 
 
 class ReauthorizationRequired(SpotifyError):
@@ -33,6 +58,17 @@ class ReauthorizationRequired(SpotifyError):
 
 class AccessTokenRejected(ReauthorizationRequired):
     pass
+
+
+class WriteOutcomeUnknown(SpotifyError):
+    """The caller must reconcile the write with Spotify before repeating it."""
+
+    def __init__(self, status_code: int, *, upstream_status: int | None = None) -> None:
+        super().__init__(
+            status_code,
+            "spotify_write_outcome_unknown",
+            upstream_status=upstream_status,
+        )
 
 
 class Tokens(BaseModel):
@@ -59,10 +95,18 @@ class Account(BaseModel):
 
 
 class SpotifyClient:
-    def __init__(self, client_id: str, redirect_uri: str, http: httpx.Client) -> None:
+    def __init__(
+        self,
+        client_id: str,
+        redirect_uri: str,
+        http: httpx.Client,
+        *,
+        max_retries: int = 3,
+    ) -> None:
         self.client_id = client_id
         self.redirect_uri = redirect_uri
         self.http = http
+        self.max_retries = max_retries
 
     def authorization_url(self, state: str, verifier: str) -> str:
         challenge = (
@@ -97,13 +141,27 @@ class SpotifyClient:
             previous_refresh=tokens.refresh_token,
         )
 
-    def profile(self, access_token: str) -> Account:
-        response = self._send(
-            "GET", PROFILE_URL, headers={"Authorization": f"Bearer {access_token}"}
+    def api_request(
+        self,
+        method: str,
+        path: str,
+        access_token: str,
+        *,
+        params: httpx.QueryParams | dict[str, str] | None = None,
+        json: dict[str, object] | None = None,
+    ) -> httpx.Response:
+        if not path.startswith("/"):
+            raise ValueError("Spotify API path must start with a slash")
+        return self._send(
+            method,
+            f"{API_URL}{path}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params,
+            json=json,
         )
-        if response.status_code == 401:
-            raise AccessTokenRejected
-        self._check_response(response)
+
+    def profile(self, access_token: str) -> Account:
+        response = self.api_request("GET", "/me", access_token)
         try:
             return Account.model_validate_json(response.content)
         except ValidationError:
@@ -115,14 +173,6 @@ class SpotifyClient:
         response = self._send(
             "POST", TOKEN_URL, data={**data, "client_id": self.client_id}
         )
-        if response.status_code == 400:
-            try:
-                error = response.json()
-            except ValueError:
-                error = None
-            if isinstance(error, dict) and error.get("error") == "invalid_grant":
-                raise ReauthorizationRequired
-        self._check_response(response)
         try:
             payload = TokenResponse.model_validate_json(response.content)
         except ValidationError:
@@ -148,20 +198,92 @@ class SpotifyClient:
         *,
         data: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
+        params: httpx.QueryParams | dict[str, str] | None = None,
+        json: dict[str, object] | None = None,
     ) -> httpx.Response:
-        try:
-            return self.http.request(method, url, data=data, headers=headers)
-        except httpx.TimeoutException:
-            raise SpotifyError(504, "spotify_timeout") from None
-        except httpx.RequestError:
-            raise SpotifyError(502, "spotify_unavailable") from None
+        safe_read = method.upper() in {"GET", "HEAD"}
+        oauth = url == TOKEN_URL
+        attempt = 0
+        while True:
+            delay = 2 ** min(attempt, 2)
+            try:
+                response = self.http.request(
+                    method, url, data=data, headers=headers, params=params, json=json
+                )
+            except httpx.RequestError as exc:
+                status = 504 if isinstance(exc, httpx.TimeoutException) else 502
+                if (
+                    not safe_read
+                    and not oauth
+                    and isinstance(exc, AMBIGUOUS_WRITE_ERRORS)
+                ):
+                    raise WriteOutcomeUnknown(status) from None
+                code = "spotify_timeout" if status == 504 else "spotify_unavailable"
+                error = SpotifyError(status, code)
+                transient = isinstance(exc, TRANSIENT_ERRORS)
+            else:
+                if response.is_success:
+                    return response
+                error = self._response_error(
+                    response, oauth=oauth, write=not safe_read and not oauth
+                )
+                transient = 500 <= response.status_code <= 599
+                if error.code == "spotify_rate_limited":
+                    delay = (
+                        error.retry_after if error.retry_after is not None else delay
+                    )
+                    error.retry_after = delay
+                    transient = delay <= MAX_INLINE_RATE_LIMIT_WAIT
+
+            if not (safe_read and transient and attempt < self.max_retries):
+                raise error from None
+            sleep(delay)
+            attempt += 1
 
     @staticmethod
-    def _check_response(response: httpx.Response) -> None:
-        if response.is_success:
-            return
-        if response.status_code == 403:
-            raise SpotifyError(403, "spotify_access_denied")
-        if response.status_code == 429:
-            raise SpotifyError(429, "spotify_rate_limited")
-        raise SpotifyError(502, "spotify_unavailable")
+    def _response_error(
+        response: httpx.Response, *, oauth: bool, write: bool
+    ) -> SpotifyError:
+        status = response.status_code
+        if oauth and status == 400 and _error_body(response) == "invalid_grant":
+            return ReauthorizationRequired()
+        if not oauth and status == 401:
+            return AccessTokenRejected()
+        if status == 429:
+            error = _error_body(response)
+            quota_exceeded = (
+                isinstance(error, dict) and error.get("reason") == "QUOTA_EXCEEDED"
+            )
+            return SpotifyError(
+                429,
+                "spotify_quota_exceeded" if quota_exceeded else "spotify_rate_limited",
+                upstream_status=status,
+                retry_after=_retry_after(response),
+            )
+        if write and 500 <= status <= 599:
+            return WriteOutcomeUnknown(502, upstream_status=status)
+        client_errors = {
+            400: "spotify_bad_request",
+            403: "spotify_access_denied",
+            404: "spotify_not_found",
+        }
+        code = client_errors.get(status)
+        if code is not None:
+            return SpotifyError(status, code, upstream_status=status)
+        return SpotifyError(502, "spotify_unavailable", upstream_status=status)
+
+
+def _error_body(response: httpx.Response) -> object:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("error") if isinstance(body, dict) else None
+
+
+def _retry_after(response: httpx.Response) -> int | None:
+    try:
+        seconds = int(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
