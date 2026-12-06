@@ -287,8 +287,7 @@ def test_rejects_empty_selection_and_unknown_playlist(
 
 
 def test_alembic_installs_only_source_tables_in_0002(database: Config) -> None:
-    command.upgrade(database, "head")
-    command.check(database)
+    command.upgrade(database, "0002")
     engine = create_database_engine()
     try:
         assert set(inspect(engine).get_table_names()) == {

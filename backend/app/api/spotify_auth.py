@@ -24,6 +24,7 @@ from app.providers.spotify import (
     AccessTokenRejected,
     Account,
     ReauthorizationRequired,
+    RequestBudget,
     SpotifyClient,
     SpotifyError,
     Tokens,
@@ -199,17 +200,20 @@ class SpotifyReadSession:
                 pass
         return self._refresh_profile()
 
-    def get(self, path: str, params: dict[str, str]) -> httpx.Response:
+    def get(
+        self, path: str, params: dict[str, str], *, budget: RequestBudget | None = None
+    ) -> httpx.Response:
         if self.tokens.expires_at > time():
             try:
                 return self.client.api_request(
-                    "GET", path, self.tokens.access_token, params=params
+                    "GET", path, self.tokens.access_token, params=params, budget=budget
                 )
             except AccessTokenRejected:
-                pass
+                if budget is not None and budget.remaining <= 0:
+                    raise
         self._refresh_profile()
         return self.client.api_request(
-            "GET", path, self.tokens.access_token, params=params
+            "GET", path, self.tokens.access_token, params=params, budget=budget
         )
 
 

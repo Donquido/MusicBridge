@@ -1,4 +1,5 @@
 from base64 import urlsafe_b64encode
+from dataclasses import dataclass
 from hashlib import sha256
 from time import sleep, time
 from urllib.parse import urlencode
@@ -94,6 +95,11 @@ class Account(BaseModel):
     display_name: str | None = None
 
 
+@dataclass
+class RequestBudget:
+    remaining: int
+
+
 class SpotifyClient:
     def __init__(
         self,
@@ -149,6 +155,7 @@ class SpotifyClient:
         *,
         params: httpx.QueryParams | dict[str, str] | None = None,
         json: dict[str, object] | None = None,
+        budget: RequestBudget | None = None,
     ) -> httpx.Response:
         if not path.startswith("/"):
             raise ValueError("Spotify API path must start with a slash")
@@ -158,6 +165,7 @@ class SpotifyClient:
             headers={"Authorization": f"Bearer {access_token}"},
             params=params,
             json=json,
+            budget=budget,
         )
 
     def profile(self, access_token: str) -> Account:
@@ -200,11 +208,16 @@ class SpotifyClient:
         headers: dict[str, str] | None = None,
         params: httpx.QueryParams | dict[str, str] | None = None,
         json: dict[str, object] | None = None,
+        budget: RequestBudget | None = None,
     ) -> httpx.Response:
         safe_read = method.upper() in {"GET", "HEAD"}
         oauth = url == TOKEN_URL
         attempt = 0
         while True:
+            if budget is not None:
+                if budget.remaining <= 0:
+                    raise SpotifyError(429, "spotify_search_budget_exhausted")
+                budget.remaining -= 1
             delay = 2 ** min(attempt, 2)
             try:
                 response = self.http.request(
@@ -235,7 +248,12 @@ class SpotifyClient:
                     error.retry_after = delay
                     transient = delay <= MAX_INLINE_RATE_LIMIT_WAIT
 
-            if not (safe_read and transient and attempt < self.max_retries):
+            if not (
+                safe_read
+                and transient
+                and attempt < self.max_retries
+                and (budget is None or budget.remaining > 0)
+            ):
                 raise error from None
             sleep(delay)
             attempt += 1

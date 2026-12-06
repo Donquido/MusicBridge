@@ -12,49 +12,9 @@ from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifyReadSession, spotify_read_session
 from app.database.queries import read_credentials
 from app.providers import spotify, yandex
+from app.providers.spotify_search import SearchResult, SpotifyTrack
 
 router = APIRouter(prefix="/api/diagnostics", tags=["diagnostics"])
-
-
-class Artist(BaseModel):
-    name: str
-
-
-class Track(BaseModel):
-    id: str | None = None
-    name: str | None = None
-    uri: str | None = None
-    is_playable: bool | None = None
-    artists: list[Artist] = Field(default_factory=list)
-    duration_ms: int | None = None
-    external_ids: dict[str, str] | None = None
-    external_urls: dict[str, str] = Field(default_factory=dict)
-    restrictions: dict[str, str] | None = None
-
-    @property
-    def isrc(self) -> str | None:
-        return (self.external_ids or {}).get("isrc")
-
-    def summary(self) -> dict[str, object]:
-        return {
-            "id": self.id,
-            "name": self.name,
-            "uri": self.uri,
-            "artists": [artist.name for artist in self.artists],
-            "duration_ms": self.duration_ms,
-            "external_ids_isrc": self.isrc,
-            "is_playable": self.is_playable,
-            "restriction": (self.restrictions or {}).get("reason"),
-            "url": self.external_urls.get("spotify"),
-        }
-
-
-class TrackPage(BaseModel):
-    items: list[Track]
-
-
-class SearchResult(BaseModel):
-    tracks: TrackPage
 
 
 class Playlist(BaseModel):
@@ -70,7 +30,7 @@ class PlaylistPage(BaseModel):
 
 
 class PlaylistItem(BaseModel):
-    item: Track | None
+    item: SpotifyTrack | None
 
 
 class PlaylistItems(BaseModel):
@@ -122,7 +82,9 @@ class SpotifyReadProbe:
 
         return self.check(name, read)
 
-    def search(self, source_id: str, mode: str, query: str) -> list[Track] | None:
+    def search(
+        self, source_id: str, mode: str, query: str
+    ) -> list[SpotifyTrack] | None:
         page = self.get(
             f"search_{mode}:{source_id}",
             "/search",
@@ -143,7 +105,7 @@ def _text_query(track: yandex.SampleTrack) -> str | None:
 
 
 def _query_summary(
-    mode: str, query: str, candidates: list[Track] | None, uris: list[str]
+    mode: str, query: str, candidates: list[SpotifyTrack] | None, uris: list[str]
 ) -> dict[str, object]:
     if candidates is not None:
         uris.extend(

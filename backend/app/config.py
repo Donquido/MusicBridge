@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     http_max_retries: int = Field(default=3, ge=0)
 
     match_auto_threshold: float = Field(default=95, ge=0, le=100)
+    match_max_search_attempts: int = Field(default=5, ge=1)
     match_review_threshold: float = Field(default=70, ge=0, le=100)
 
     spotify_client_id: str = ""

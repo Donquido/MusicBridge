@@ -143,15 +143,15 @@ def _version_score(left: NormalizedTrack, right: NormalizedTrack) -> int | None:
     return 100 if left.versions or labels or explicit_known else None
 
 
-def _canonical_isrc(value: str | None) -> str | None:
+def canonical_isrc(value: str | None) -> str | None:
     raw = re.sub(r"^ISRC\s+", "", (value or "").strip().upper())
     code = "".join(raw.replace("-", "").split())
     return code if _ISRC.fullmatch(code) else None
 
 
 def _same_isrc(left: MatchTrack, right: MatchTrack) -> bool:
-    left_code = _canonical_isrc(left.isrc)
-    return left_code is not None and left_code == _canonical_isrc(right.isrc)
+    left_code = canonical_isrc(left.isrc)
+    return left_code is not None and left_code == canonical_isrc(right.isrc)
 
 
 def _criteria(
@@ -192,8 +192,8 @@ def score_candidate(
     difference = _duration_difference(left, right)
     version_score = _version_score(left, right)
     left_code, right_code = (
-        _canonical_isrc(source.isrc),
-        _canonical_isrc(candidate.track.isrc),
+        canonical_isrc(source.isrc),
+        canonical_isrc(candidate.track.isrc),
     )
     same_isrc = left_code is not None and left_code == right_code
 

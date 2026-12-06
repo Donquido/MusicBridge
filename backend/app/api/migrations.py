@@ -1,15 +1,17 @@
 from typing import Annotated, Self
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
-from app.database.models import Migration, Playlist, PlaylistItem, Track
+from app.api.spotify_auth import spotify_read_session
+from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.database.queries import read_credentials
 from app.providers import spotify, yandex
+from app.services.matching import match_summary, pending_count, run_matching
 from app.services.source_snapshot import store_collections
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
@@ -135,6 +137,49 @@ def get_migration(migration_id: int, request: Request) -> dict[str, object]:
         return _snapshot(session, migration)
 
 
+@router.post("/{migration_id}/start")
+def start_matching(
+    migration_id: int, request: Request, response: Response
+) -> dict[str, object]:
+    """Search the stored snapshot and reuse transactionally saved results."""
+    engine = request.app.state.database_engine
+    with Session(engine) as session:
+        migration = session.get(Migration, migration_id)
+        if migration is None:
+            raise ApiError(404, "migration_not_found")
+        target_id = migration.target_connection_id
+        remaining = pending_count(session, migration_id)
+
+    error = None
+    if remaining:
+        settings = request.app.state.settings
+        with spotify_read_session(target_id, request) as reader:
+            error = run_matching(
+                engine,
+                reader,
+                migration_id,
+                max_attempts=settings.match_max_search_attempts,
+                thresholds=settings.match_thresholds,
+            )
+    if error is not None and error.retry_after is not None:
+        response.headers["Retry-After"] = str(error.retry_after)
+
+    with Session(engine) as session:
+        counts = dict(
+            session.execute(
+                select(Match.status, func.count())
+                .where(Match.migration_id == migration_id)
+                .group_by(Match.status)
+            ).all()
+        )
+        return {
+            "migration_id": migration_id,
+            "counts": counts,
+            "remaining": pending_count(session, migration_id),
+            "stopped": error.code if error is not None else None,
+        }
+
+
 @router.get("/{migration_id}/tracks")
 def get_positions(
     migration_id: int,
@@ -148,8 +193,15 @@ def get_positions(
         if playlist is None or playlist.migration_id != migration_id:
             raise ApiError(404, "migration_collection_not_found")
         positions = session.execute(
-            select(PlaylistItem, Track)
+            select(PlaylistItem, Track, Match)
             .outerjoin(Track, Track.id == PlaylistItem.track_id)
+            .outerjoin(
+                Match,
+                and_(
+                    Match.migration_id == migration_id,
+                    Match.track_id == PlaylistItem.track_id,
+                ),
+            )
             .where(PlaylistItem.playlist_id == playlist_id)
             .order_by(PlaylistItem.position)
             .offset(offset)
@@ -164,6 +216,7 @@ def get_positions(
                     "added_at": position.added_at,
                     "available": position.available,
                     "source_album_id": position.source_album_id,
+                    "match": match_summary(match) if match else None,
                     "track": {
                         "id": track.id,
                         "source_id": track.source_id,
@@ -177,6 +230,6 @@ def get_positions(
                     if track
                     else None,
                 }
-                for position, track in positions
+                for position, track, match in positions
             ],
         }

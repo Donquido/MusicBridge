@@ -8,6 +8,7 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     func,
+    text,
     true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -115,3 +116,26 @@ class PlaylistItem(Base):
     available: Mapped[bool] = mapped_column(server_default=true())
     position: Mapped[int]
     added_at: Mapped[datetime | None]
+
+
+class Match(Base):
+    __tablename__ = "matches"
+    __table_args__ = (
+        UniqueConstraint("migration_id", "track_id", name="uq_matches_track"),
+        UniqueConstraint("migration_id", "id", name="uq_matches_migration_id"),
+        CheckConstraint("confidence BETWEEN 0 AND 100", name="ck_matches_confidence"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    migration_id: Mapped[int] = mapped_column(ForeignKey("migrations.id"))
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id"))
+    status: Mapped[str]
+    target_track_id: Mapped[str | None]
+    confidence: Mapped[float | None]
+    candidates: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    manually_selected: Mapped[bool] = mapped_column(default=False)
+    error_message: Mapped[str | None]
+    reasons: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default=text("'[]'")
+    )
+    search_attempts: Mapped[int] = mapped_column(server_default=text("0"))
