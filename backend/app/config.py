@@ -1,9 +1,10 @@
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.matching.scorer import MatchThresholds
 from app.providers.spotify import CALLBACK_PATH
 
 
@@ -15,6 +16,9 @@ class Settings(BaseSettings):
 
     http_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
     http_max_retries: int = Field(default=3, ge=0)
+
+    match_auto_threshold: float = Field(default=95, ge=0, le=100)
+    match_review_threshold: float = Field(default=70, ge=0, le=100)
 
     spotify_client_id: str = ""
     spotify_redirect_uri: str = ""
@@ -44,4 +48,18 @@ class Settings(BaseSettings):
         return (
             self.spotify_redirect_uri
             or f"http://127.0.0.1:{self.app_port}{CALLBACK_PATH}"
+        )
+
+    @model_validator(mode="after")
+    def validate_match_thresholds(self) -> Self:
+        if self.match_review_threshold > self.match_auto_threshold:
+            raise ValueError(
+                "MATCH_REVIEW_THRESHOLD cannot exceed MATCH_AUTO_THRESHOLD"
+            )
+        return self
+
+    @property
+    def match_thresholds(self) -> MatchThresholds:
+        return MatchThresholds(
+            auto=self.match_auto_threshold, review=self.match_review_threshold
         )
