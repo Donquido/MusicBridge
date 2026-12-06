@@ -46,6 +46,16 @@ uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.
 
 Код `yandex_invalid_token` означает, что требуется действующий токен. При `yandex_timeout` можно повторить запрос. При `credentials_unavailable` проверьте `ENCRYPTION_KEY`.
 
+### Spotify
+
+Укажите `SPOTIFY_CLIENT_ID` в корневом `.env` и добавьте в настройки приложения Spotify точный redirect URI. Для порта 8080 по умолчанию это `http://127.0.0.1:8080/api/auth/spotify/callback`. При необходимости задайте другой URI через `SPOTIFY_REDIRECT_URI`. Нужны применённая миграция и действующий `ENCRYPTION_KEY`.
+
+Откройте в браузере `http://127.0.0.1:8080/api/auth/spotify` и подтвердите четыре запрошенных разрешения. После callback браузер откроет список подключений.
+
+- `GET /api/connections/{id}/profile` читает профиль Spotify и при необходимости обновляет токены.
+- `DELETE /api/connections/{id}` локально удаляет оба токена и сведения профиля Spotify.
+- При `spotify_reauthorize` снова откройте ссылку авторизации.
+
 Команды сборки и проверок из `backend/`.
 
 ```sh

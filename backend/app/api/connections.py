@@ -5,10 +5,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
-from app.database.credentials import encrypt_credentials
 from app.database.models import Connection
-from app.database.queries import create_connection, get_connection, read_credentials
-from app.providers import yandex
+from app.database.queries import read_credentials, save_connection
+from app.providers import spotify, yandex
 
 router = APIRouter(prefix="/api/connections", tags=["connections"])
 
@@ -34,11 +33,11 @@ class ConnectionInfo(BaseModel):
     display_name: str | None
 
 
-def _active_connection(session: Session, connection_id: int) -> Connection:
+def active_connection(session: Session, connection_id: int) -> Connection:
     connection = session.get(Connection, connection_id)
     if (
         connection is None
-        or connection.provider != yandex.PROVIDER
+        or connection.provider not in {yandex.PROVIDER, spotify.PROVIDER}
         or not connection.encrypted_credentials
     ):
         raise ApiError(404, "connection_not_found")
@@ -51,7 +50,7 @@ def list_connections(request: Request) -> list[ConnectionInfo]:
         connections = session.scalars(
             select(Connection)
             .where(
-                Connection.provider == yandex.PROVIDER,
+                Connection.provider.in_((yandex.PROVIDER, spotify.PROVIDER)),
                 Connection.encrypted_credentials != b"",
             )
             .order_by(Connection.id)
@@ -65,23 +64,13 @@ def connect_yandex(body: YandexToken, request: Request) -> ConnectionInfo:
     account = yandex.get_account(token)
     try:
         with Session(request.app.state.database_engine) as session, session.begin():
-            connection = get_connection(
-                session, yandex.PROVIDER, account.external_user_id
+            connection = save_connection(
+                session,
+                provider=yandex.PROVIDER,
+                external_user_id=account.external_user_id,
+                credentials=token.encode(),
+                display_name=account.display_name,
             )
-            if connection is None:
-                connection = create_connection(
-                    session,
-                    provider=yandex.PROVIDER,
-                    external_user_id=account.external_user_id,
-                    credentials=token.encode(),
-                    display_name=account.display_name,
-                )
-                session.flush()
-            else:
-                if connection.encrypted_credentials:
-                    read_credentials(connection)
-                connection.encrypted_credentials = encrypt_credentials(token.encode())
-                connection.display_name = account.display_name
             return ConnectionInfo.model_validate(connection)
     except IntegrityError:
         raise ApiError(409, "connection_conflict") from None
@@ -90,7 +79,9 @@ def connect_yandex(body: YandexToken, request: Request) -> ConnectionInfo:
 @router.get("/{connection_id}/collections")
 def list_collections(connection_id: int, request: Request) -> list[yandex.Collection]:
     with Session(request.app.state.database_engine) as session:
-        connection = _active_connection(session, connection_id)
+        connection = active_connection(session, connection_id)
+        if connection.provider != yandex.PROVIDER:
+            raise ApiError(404, "collections_not_available")
         token = read_credentials(connection).decode()
         external_user_id = connection.external_user_id
     return yandex.get_collections(token, external_user_id)
@@ -99,7 +90,10 @@ def list_collections(connection_id: int, request: Request) -> list[yandex.Collec
 @router.delete("/{connection_id}", status_code=204)
 def disconnect(connection_id: int, request: Request) -> Response:
     with Session(request.app.state.database_engine) as session, session.begin():
-        connection = _active_connection(session, connection_id)
+        connection = active_connection(session, connection_id)
         # Clear the token while keeping old migration foreign keys valid.
         connection.encrypted_credentials = b""
+        if connection.provider == spotify.PROVIDER:
+            connection.display_name = None
+            connection.external_user_id = f"disconnected:{connection.id}"
     return Response(status_code=204)
