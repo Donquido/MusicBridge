@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException
 
 from app.api.connections import router as connections_router
 from app.api.errors import ApiError
+from app.api.migrations import router as migrations_router
 from app.api.read_probe import router as read_probe_router
 from app.api.spotify_auth import SpotifyAuthorization
 from app.api.spotify_auth import router as spotify_router
@@ -70,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(connections_router)
     app.include_router(spotify_router)
     app.include_router(read_probe_router)
+    app.include_router(migrations_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> Response:

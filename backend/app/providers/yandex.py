@@ -1,7 +1,9 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Literal
+from urllib.parse import quote
 
 from yandex_music import Client, Playlist, Track
 from yandex_music.exceptions import TimedOutError, UnauthorizedError, YandexMusicError
@@ -170,3 +172,118 @@ def sample_tracks(
                     metadata_found=True,
                 )
     return list(tracks.values()), len(lookup_ids)
+
+
+class IncompleteCollectionError(ProviderError):
+    """The source reported more positions than it returned."""
+
+
+@dataclass(frozen=True)
+class SourceEntry:
+    source_id: str | None
+    album_id: str | None
+    added_at: datetime | None
+    available: bool | None
+    track: Track | None
+
+
+@dataclass(frozen=True)
+class SourceCollection:
+    collection: Collection
+    entries: list[SourceEntry]
+
+
+def _source_id(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    return str(value) or None
+
+
+def _added_at(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        date = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return date.astimezone(UTC).replace(tzinfo=None) if date.tzinfo else date
+
+
+def _source_entry(client: Client, value: object) -> SourceEntry:
+    if not isinstance(value, dict):
+        return SourceEntry(None, None, None, False, None)
+    track = Track.de_json(value.get("track"), client)
+    raw_id = _source_id(value.get("id")) or (_source_id(track.id) if track else None)
+    album_id = _source_id(value.get("albumId", value.get("album_id")))
+    if album_id is None and raw_id and ":" in raw_id:
+        album_id = raw_id.split(":", 1)[1] or None
+    available = value.get("available")
+    return SourceEntry(
+        _track_id(raw_id) if raw_id else None,
+        album_id,
+        _added_at(value.get("timestamp")),
+        available if isinstance(available, bool) else None,
+        track,
+    )
+
+
+def read_source_collection(
+    token: str, user_id: str, collection: Collection
+) -> SourceCollection:
+    # The SDK model filters null entries. Use its authenticated transport here
+    # to retain every position in the provider's raw track array.
+    user = quote(user_id, safe="")
+    with _client(token) as client:
+        if collection.kind == "liked_tracks":
+            data = client.request.get(
+                f"{client.base_url}/users/{user}/likes/tracks",
+                {"if-modified-since-revision": 0},
+                timeout=REQUEST_TIMEOUT,
+            )
+            data = data.get("library") if isinstance(data, dict) else None
+        else:
+            data = client.request.get(
+                f"{client.base_url}/users/{user}/playlists/{quote(collection.id, safe='')}",
+                timeout=REQUEST_TIMEOUT,
+            )
+
+        if not isinstance(data, dict):
+            raise ProviderError
+        tracks = data.get("tracks")
+        declared_count = data.get(
+            "track_count", data.get("trackCount", collection.track_count)
+        )
+        if tracks is None and declared_count == 0:
+            tracks = []
+        if not isinstance(tracks, list):
+            raise ProviderError
+        if (
+            data.get("next")
+            or isinstance(declared_count, int)
+            and declared_count > len(tracks)
+        ):
+            raise IncompleteCollectionError
+        title = data.get("title")
+        description = data.get("description", collection.description)
+        details = replace(
+            collection,
+            title=title if isinstance(title, str) else collection.title,
+            description=description if isinstance(description, str) else None,
+            track_count=len(tracks),
+        )
+        return SourceCollection(
+            details, [_source_entry(client, value) for value in tracks]
+        )
+
+
+def read_source_tracks(token: str, track_ids: list[str]) -> dict[str, Track]:
+    if not track_ids:
+        return {}
+    with _client(token) as client:
+        tracks = client.tracks(track_ids, with_positions=False, timeout=REQUEST_TIMEOUT)
+    requested = set(track_ids)
+    return {
+        _track_id(track.id): track
+        for track in tracks
+        if track.id is not None and _track_id(track.id) in requested
+    }

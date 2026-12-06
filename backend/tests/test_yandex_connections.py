@@ -247,16 +247,16 @@ def test_disconnect_keeps_referenced_account_and_requires_no_key(
     try:
         with engine.begin() as conn:
             conn.exec_driver_sql(
-                "CREATE TABLE migrations (connection_id INTEGER REFERENCES connections(id))"
+                "INSERT INTO migrations (source_connection_id, target_connection_id, status, options) "
+                "VALUES (1, 1, 'CREATED', '{}')"
             )
-            conn.exec_driver_sql("INSERT INTO migrations VALUES (1)")
         monkeypatch.delenv("ENCRYPTION_KEY")
         assert api.delete("/api/connections/1").status_code == 204
         assert api.get("/api/connections").json() == []
         with engine.connect() as conn:
             assert (
                 conn.exec_driver_sql(
-                    "SELECT connection_id FROM migrations"
+                    "SELECT source_connection_id FROM migrations"
                 ).scalar_one()
                 == 1
             )

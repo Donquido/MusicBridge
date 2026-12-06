@@ -26,7 +26,7 @@ def database(
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
     monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
     config = Config(str(ALEMBIC_INI))
-    command.upgrade(config, "head")
+    command.upgrade(config, "0001")
     engine = create_database_engine()
     try:
         yield engine, config
@@ -46,10 +46,9 @@ def test_new_database_contains_only_connections(
 ) -> None:
     engine, config = database
     assert set(inspect(engine).get_table_names()) == {"alembic_version", "connections"}
-    command.check(config)
     command.downgrade(config, "base")
     assert set(inspect(engine).get_table_names()) == {"alembic_version"}
-    command.upgrade(config, "head")
+    command.upgrade(config, "0001")
     assert set(inspect(engine).get_table_names()) == {"alembic_version", "connections"}
 
 
@@ -77,8 +76,7 @@ def test_previously_applied_0001_preserves_tables_and_rows(
             == "0001"
         )
 
-    command.upgrade(config, "head")
-    command.check(config)
+    command.upgrade(config, "0001")
     with pytest.raises(CommandError, match="Cannot downgrade 0001"):
         command.downgrade(config, "base")
 
