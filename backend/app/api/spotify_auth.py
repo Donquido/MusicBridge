@@ -8,8 +8,8 @@ from time import monotonic, time
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
-from pydantic import ValidationError
-from sqlalchemy import Engine, update
+from pydantic import StrictBool, TypeAdapter, ValidationError
+from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -20,6 +20,7 @@ from app.database.models import Connection
 from app.database.queries import read_credentials, save_connection
 from app.providers.spotify import (
     CALLBACK_PATH,
+    LIBRARY_BATCH_SIZE,
     PROVIDER,
     AccessTokenRejected,
     Account,
@@ -141,7 +142,7 @@ def _load_tokens(connection: Connection) -> Tokens:
         raise CredentialError("Invalid saved Spotify credentials") from None
 
 
-class SpotifyReadSession:
+class SpotifySession:
     def __init__(
         self, engine: Engine, client: SpotifyClient, connection: Connection
     ) -> None:
@@ -216,6 +217,59 @@ class SpotifyReadSession:
             "GET", path, self.tokens.access_token, params=params, budget=budget
         )
 
+    def _ensure_connected(self) -> None:
+        with Session(self.engine) as session:
+            ciphertext = session.scalar(
+                select(Connection.encrypted_credentials).where(
+                    Connection.id == self.connection_id,
+                    Connection.external_user_id == self.account_id,
+                )
+            )
+        if ciphertext != self.ciphertext:
+            raise ApiError(409, "connection_changed")
+
+    def liked_tracks_contains(self, uris: list[str]) -> list[bool]:
+        response = self.get("/me/library/contains", _library_params(uris))
+        try:
+            saved = _SAVED_ITEMS.validate_json(response.content)
+        except ValidationError:
+            raise SpotifyError(
+                502, "spotify_invalid_response", upstream_status=response.status_code
+            ) from None
+        if len(saved) != len(uris):
+            raise SpotifyError(
+                502, "spotify_invalid_response", upstream_status=response.status_code
+            )
+        return saved
+
+    def save_liked_tracks(self, uris: list[str]) -> None:
+        params = _library_params(uris)
+
+        def save() -> None:
+            self._ensure_connected()
+            self.client.api_request(
+                "PUT", "/me/library", self.tokens.access_token, params=params
+            )
+
+        if self.tokens.expires_at > time():
+            try:
+                save()
+                return
+            except AccessTokenRejected:
+                # A rejected request did not write. Refresh once and verify the account.
+                pass
+        self._refresh_profile()
+        save()
+
+
+_SAVED_ITEMS = TypeAdapter(list[StrictBool])
+
+
+def _library_params(uris: list[str]) -> dict[str, str]:
+    if not 1 <= len(uris) <= LIBRARY_BATCH_SIZE:
+        raise ValueError("Invalid Spotify library batch size")
+    return {"uris": ",".join(uris)}
+
 
 @contextmanager
 def open_spotify_read_session(
@@ -223,7 +277,7 @@ def open_spotify_read_session(
     authorization: SpotifyAuthorization,
     client: SpotifyClient | None,
     connection_id: int,
-) -> Iterator[SpotifyReadSession]:
+) -> Iterator[SpotifySession]:
     if client is None:
         raise ApiError(503, "spotify_not_configured")
     with authorization.refresh_lock:
@@ -231,13 +285,13 @@ def open_spotify_read_session(
             connection = active_connection(session, connection_id)
             if connection.provider != PROVIDER:
                 raise ApiError(404, "profile_not_available")
-            reader = SpotifyReadSession(engine, client, connection)
+            reader = SpotifySession(engine, client, connection)
         yield reader
 
 
 def spotify_read_session(
     connection_id: int, request: Request
-) -> AbstractContextManager[SpotifyReadSession]:
+) -> AbstractContextManager[SpotifySession]:
     state = request.app.state
     return open_spotify_read_session(
         state.database_engine,

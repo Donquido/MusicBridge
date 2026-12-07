@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
+from app.api.spotify_auth import SpotifySession
 from app.config import Settings
 from app.database.credentials import CredentialError
 from app.database.models import ACTIVE_MIGRATION_STATES, Match, Migration
@@ -19,11 +21,13 @@ from app.database.queries import read_credentials
 from app.logging_config import logger
 from app.matching.search import SearchReader
 from app.providers import spotify, yandex
+from app.services.import_plan import ConfirmedImport
+from app.services.liked_import import run_liked_import
 from app.services.matching import WAIT_STATES, run_matching
 from app.services.source_snapshot import run_source
 
 Action = Literal["start", "pause", "resume", "cancel", "retry"]
-RUNNING = ("FETCHING", "MATCHING")
+RUNNING = ("FETCHING", "MATCHING", "IMPORTING")
 
 
 class WorkInterrupted(Exception):
@@ -52,7 +56,7 @@ class MigrationWorker:
         self,
         engine: Engine,
         settings: Settings,
-        open_reader: Callable[[int], AbstractContextManager[SearchReader]],
+        open_reader: Callable[[int], AbstractContextManager[SpotifySession]],
     ) -> None:
         self.engine = engine
         self.settings = settings
@@ -66,11 +70,17 @@ class MigrationWorker:
     def start(self) -> None:
         if not Path(self.engine.url.database).is_file():
             return
+        schema = inspect(self.engine)
         try:
-            columns = inspect(self.engine).get_columns("migrations")
+            columns = schema.get_columns("migrations")
+            import_columns = schema.get_columns("import_items")
         except NoSuchTableError:
             return
         if not {"phase", "confirmed_import"} <= {column["name"] for column in columns}:
+            return
+        if not {"track_uri", "batch_index"} <= {
+            column["name"] for column in import_columns
+        }:
             return
         with self.write() as session:
             session.execute(
@@ -103,6 +113,9 @@ class MigrationWorker:
                 self._transition(session, migration, action)
         except IntegrityError:
             raise ApiError(409, "migration_already_active") from None
+        self.wake()
+
+    def wake(self) -> None:
         self._wake.set()
 
     @staticmethod
@@ -226,7 +239,9 @@ class MigrationWorker:
         if not can_run():
             return
         try:
-            if migration.phase == "FETCHING":
+            if migration.phase == "IMPORTING":
+                self._import_likes(migration, can_run)
+            elif migration.phase == "FETCHING":
                 with Session(self.engine) as session:
                     source = active_connection(session, migration.source_connection_id)
                     token = read_credentials(source).decode()
@@ -278,6 +293,33 @@ class MigrationWorker:
         except Exception:  # noqa: BLE001 - keep the worker alive without logging secrets
             self._fail(migration_id, "migration_internal_error")
 
+    def _import_likes(self, migration: Migration, can_run: Callable[[], bool]) -> None:
+        with Session(self.engine) as session:
+            confirmed = session.get_one(Migration, migration.id).confirmed_import
+        if confirmed is None:
+            raise ApiError(409, "import_not_confirmed")
+        plan = ConfirmedImport.model_validate(confirmed).plan
+        if (
+            plan.migration_id != migration.id
+            or plan.target_connection_id != migration.target_connection_id
+        ):
+            raise ApiError(409, "liked_import_plan_invalid")
+        if run_liked_import(
+            self.engine,
+            plan,
+            open_reader=self.open_reader,
+            can_run=can_run,
+            write=self.write,
+        ):
+            has_playlists = any(
+                destination.kind == "private_playlist"
+                for collection in plan.collections
+                for destination in collection.destinations
+            )
+            self._advance(
+                migration.id, "IMPORTING", "READY" if has_playlists else "COMPLETED"
+            )
+
     def _advance(self, migration_id: int, old: str, new: str) -> None:
         with self.write() as session:
             migration = session.get_one(Migration, migration_id)
@@ -287,6 +329,8 @@ class MigrationWorker:
                     migration.phase = new
                 migration.current_track_id = None
                 migration.error_message = None
+                if new == "COMPLETED":
+                    migration.completed_at = datetime.now(UTC).replace(tzinfo=None)
 
     def _fail(
         self, migration_id: int, code: str, retry_after: int | None = None

@@ -41,6 +41,8 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Mock:
 def api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: Mock
 ) -> Iterator[TestClient]:
+    # Exercise plan confirmation independently of the liked-items executor.
+    monkeypatch.setattr("app.api.migrations.queue_liked_import", lambda *args: False)
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'import.db'}")
     monkeypatch.setenv("APP_PORT", "8080")
     command.upgrade(Config(str(ALEMBIC_INI)), "head")
@@ -377,8 +379,7 @@ def test_0005_adds_plan_storage_without_creating_import_items(
                 "INSERT INTO migrations (source_connection_id, target_connection_id, status, options) "
                 "VALUES (1, 2, 'AWAITING_REVIEW', '{}')"
             )
-        command.upgrade(config, "head")
-        command.check(config)
+        command.upgrade(config, "0005")
         assert "import_items" not in inspect(engine).get_table_names()
         with Session(engine) as session:
             migration = session.get_one(Migration, 1)

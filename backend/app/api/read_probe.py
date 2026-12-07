@@ -4,12 +4,12 @@ from importlib.metadata import version
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import BaseModel, Field, StrictBool, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
-from app.api.spotify_auth import SpotifyReadSession, spotify_read_session
+from app.api.spotify_auth import SpotifySession, spotify_read_session
 from app.database.queries import read_credentials
 from app.providers import spotify, yandex
 from app.providers.spotify_search import SearchResult, SpotifyTrack
@@ -47,7 +47,7 @@ class Check:
 
 
 class SpotifyReadProbe:
-    def __init__(self, reader: SpotifyReadSession) -> None:
+    def __init__(self, reader: SpotifySession) -> None:
         self.reader = reader
         self.checks: list[Check] = []
         self.stopped = False
@@ -217,17 +217,10 @@ def read_probe(
         checked_uris = list(dict.fromkeys(uris))[:5]
         saved = None
         if checked_uris:
-            saved = probe.get(
+            saved = probe.check(
                 "library_contains",
-                "/me/library/contains",
-                {"uris": ",".join(checked_uris)},
-                TypeAdapter(list[StrictBool]),
+                lambda: (200, reader.liked_tracks_contains(checked_uris)),
             )
-            if saved is not None and len(saved) != len(checked_uris):
-                probe.checks[-1] = Check(
-                    "library_contains", 200, "spotify_invalid_response"
-                )
-                saved = None
 
     return {
         "yandex": {

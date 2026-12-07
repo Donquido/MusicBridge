@@ -8,7 +8,14 @@ from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
-from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
+from app.database.models import (
+    ImportItem,
+    Match,
+    Migration,
+    Playlist,
+    PlaylistItem,
+    Track,
+)
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
 from app.services.import_plan import (
@@ -17,6 +24,7 @@ from app.services.import_plan import (
     preview_token,
     summarize_import,
 )
+from app.services.liked_import import liked_items_for, queue_liked_import
 from app.services.matching import match_summary, pending_count, track_summary
 from app.services.migration_worker import Action
 
@@ -191,6 +199,36 @@ def preview_import(
         )
 
 
+def _confirm_plan(
+    session: Session, migration: Migration, confirmation: ImportConfirmation
+) -> ConfirmedImport:
+    if migration.confirmed_import is not None and migration.status != "CANCELLED":
+        saved = ConfirmedImport.model_validate(migration.confirmed_import)
+        if (
+            confirmation.preview_token != saved.preview_token
+            or confirmation.copy_likes_to_playlist != saved.plan.copy_likes_to_playlist
+        ):
+            raise ApiError(409, "import_already_confirmed")
+        return saved
+    if migration.status != "AWAITING_REVIEW":
+        raise ApiError(409, "migration_invalid_transition")
+    plan, connected = build_import_plan(
+        session, migration, copy_likes_to_playlist=confirmation.copy_likes_to_playlist
+    )
+    token = preview_token(plan)
+    if token != confirmation.preview_token:
+        raise ApiError(409, "import_preview_changed")
+    draft = summarize_import(
+        plan, token, status=migration.status, confirmed=False, connected=connected
+    )
+    if not draft["can_confirm"]:
+        raise ApiError(409, "import_plan_blocked")
+    saved = ConfirmedImport(preview_token=token, plan=plan)
+    migration.confirmed_import = saved.model_dump(mode="json")
+    migration.status = "READY"
+    return saved
+
+
 @router.post("/{migration_id}/import")
 def confirm_import(
     migration_id: int, confirmation: ImportConfirmation, request: Request
@@ -200,37 +238,68 @@ def confirm_import(
         raise ApiError(503, "migration_schema_unavailable")
     with worker.write() as session:
         migration = _import_migration(session, migration_id)
-        if migration.status == "READY" and migration.confirmed_import is not None:
-            saved = ConfirmedImport.model_validate(migration.confirmed_import)
-            if (
-                confirmation.preview_token != saved.preview_token
-                or confirmation.copy_likes_to_playlist
-                != saved.plan.copy_likes_to_playlist
-            ):
-                raise ApiError(409, "import_already_confirmed")
-            return summarize_import(
-                saved.plan, saved.preview_token, status=migration.status, confirmed=True
-            )
-        if migration.status != "AWAITING_REVIEW":
-            raise ApiError(409, "migration_invalid_transition")
-        plan, connected = build_import_plan(
-            session,
-            migration,
-            copy_likes_to_playlist=confirmation.copy_likes_to_playlist,
+        saved = _confirm_plan(session, migration, confirmation)
+        queued = migration.status == "READY" and queue_liked_import(
+            session, migration, saved.plan
         )
-        token = preview_token(plan)
-        if token != confirmation.preview_token:
-            raise ApiError(409, "import_preview_changed")
-        draft = summarize_import(
-            plan, token, status=migration.status, confirmed=False, connected=connected
+        result = summarize_import(
+            saved.plan, saved.preview_token, status=migration.status, confirmed=True
         )
-        if not draft["can_confirm"]:
-            raise ApiError(409, "import_plan_blocked")
-        migration.confirmed_import = ConfirmedImport(
-            preview_token=token, plan=plan
-        ).model_dump(mode="json")
-        migration.status = "READY"
-        return summarize_import(plan, token, status=migration.status, confirmed=True)
+    if queued:
+        worker.wake()
+    return result
+
+
+@router.get("/{migration_id}/import/items")
+def liked_import_items(
+    migration_id: int,
+    request: Request,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict[str, object]:
+    if not request.app.state.migration_worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with Session(request.app.state.database_engine) as session:
+        migration = _import_migration(session, migration_id)
+        criteria = liked_items_for(migration_id)
+        counts = dict(
+            session.execute(
+                select(ImportItem.status, func.count())
+                .where(*criteria)
+                .group_by(ImportItem.status)
+            ).all()
+        )
+        items = session.scalars(
+            select(ImportItem)
+            .where(*criteria)
+            .order_by(ImportItem.id)
+            .offset(offset)
+            .limit(limit)
+        )
+        return {
+            "migration_id": migration_id,
+            "status": migration.status,
+            "total": sum(counts.values()),
+            "counts": counts,
+            "offset": offset,
+            "limit": limit,
+            "items": [
+                {
+                    "match_id": item.match_id,
+                    "destination": "liked_songs",
+                    "uri": item.track_uri,
+                    "batch_index": item.batch_index,
+                    "initially_saved": item.initially_saved,
+                    "save_attempts": item.save_attempts,
+                    "status": item.status,
+                    "imported_at": item.imported_at.replace(tzinfo=UTC)
+                    if item.imported_at
+                    else None,
+                    "error": item.error_message,
+                }
+                for item in items
+            ],
+        }
 
 
 REVIEW_STATUSES = (

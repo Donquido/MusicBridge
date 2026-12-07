@@ -583,8 +583,7 @@ def test_migration_adds_matches_without_import_tables(
     engine = create_database_engine()
     try:
         old_tables = set(inspect(engine).get_table_names())
-        command.upgrade(config, "head")
-        command.check(config)
+        command.upgrade(config, "0003")
         assert set(inspect(engine).get_table_names()) == old_tables | {"matches"}
         command.downgrade(config, "0002")
         assert set(inspect(engine).get_table_names()) == old_tables

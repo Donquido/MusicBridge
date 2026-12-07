@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     Computed,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     UniqueConstraint,
     func,
@@ -41,6 +42,7 @@ class Connection(Base):
 ACTIVE_MIGRATION_STATES = (
     "FETCHING",
     "MATCHING",
+    "IMPORTING",
     "PAUSED",
     "WAITING_RATE_LIMIT",
     "WAITING_QUOTA",
@@ -168,3 +170,58 @@ class Match(Base):
         JSON, default=list, server_default=text("'[]'")
     )
     search_attempts: Mapped[int] = mapped_column(server_default=text("0"))
+
+
+class ImportItem(Base):
+    __tablename__ = "import_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["migration_id", "match_id"], ["matches.migration_id", "matches.id"]
+        ),
+        ForeignKeyConstraint(
+            ["migration_id", "target_playlist_id"],
+            ["playlists.migration_id", "playlists.target_playlist_id"],
+        ),
+        CheckConstraint(
+            "(target_playlist_id IS NULL AND source_position IS NULL) OR "
+            "(target_playlist_id IS NOT NULL AND source_position IS NOT NULL "
+            "AND source_position >= 0)",
+            name="ck_import_items_destination",
+        ),
+        UniqueConstraint(
+            "migration_id",
+            "target_playlist_id",
+            "source_position",
+            name="uq_import_items_position",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    migration_id: Mapped[int] = mapped_column(ForeignKey("migrations.id"))
+    match_id: Mapped[int]
+    target_playlist_id: Mapped[str | None]
+    source_position: Mapped[int | None]
+    status: Mapped[str]
+    imported_at: Mapped[datetime | None]
+    error_message: Mapped[str | None]
+    track_uri: Mapped[str | None]
+    batch_index: Mapped[int | None]
+    initially_saved: Mapped[bool | None]
+    save_attempts: Mapped[int] = mapped_column(server_default=text("0"))
+
+
+Index(
+    "uq_import_items_liked_match",
+    ImportItem.migration_id,
+    ImportItem.match_id,
+    unique=True,
+    sqlite_where=ImportItem.target_playlist_id.is_(None),
+)
+Index(
+    "uq_import_items_liked_uri",
+    ImportItem.migration_id,
+    ImportItem.track_uri,
+    unique=True,
+    sqlite_where=ImportItem.target_playlist_id.is_(None),
+)
+Index("ix_import_items_batch", ImportItem.migration_id, ImportItem.batch_index)
