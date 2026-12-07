@@ -1,16 +1,17 @@
 from datetime import UTC, datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import and_, func, select
+from sqlalchemy import Select, and_, func, select
 from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
+from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
-from app.services.matching import match_summary, pending_count
+from app.services.matching import match_summary, pending_count, track_summary
 from app.services.migration_worker import Action
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
@@ -145,56 +146,108 @@ def retry_migration(migration_id: int, request: Request) -> dict[str, object]:
     return _command(migration_id, "retry", request)
 
 
+REVIEW_STATUSES = (
+    MatchStatus.REVIEW_REQUIRED,
+    MatchStatus.NOT_FOUND,
+    MatchStatus.UNAVAILABLE,
+    MatchStatus.ERROR,
+)
+TrackFilter = MatchStatus | Literal["all", "attention", "SKIPPED", "PENDING"]
+TrackOrder = Literal["source", "score_asc", "score_desc"]
+
+
+def _filter_tracks(rows: Select, status: TrackFilter, query: str | None) -> Select:
+    if status == "attention":
+        rows = rows.where(Match.status.in_(REVIEW_STATUSES))
+    elif status == "PENDING":
+        rows = rows.where(Match.id.is_(None))
+    elif status != "all":
+        rows = rows.where(Match.status == status)
+    if query and (needle := query.strip().casefold()):
+        artists = func.json_each(Track.artists).table_valued("value")
+        artist_hit = (
+            select(1)
+            .select_from(artists)
+            .where(func.instr(func.casefold(artists.c.value), needle) > 0)
+            .exists()
+        )
+        rows = rows.where(
+            (func.instr(func.casefold(Track.title), needle) > 0) | artist_hit
+        )
+    return rows
+
+
 @router.get("/{migration_id}/tracks")
 def get_positions(
     migration_id: int,
     request: Request,
-    playlist_id: Annotated[int, Query(gt=0)],
+    playlist_id: Annotated[int | None, Query(gt=0)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    q: Annotated[str | None, Query(max_length=250)] = None,
+    status: TrackFilter | None = None,
+    sort: TrackOrder = "source",
 ) -> dict[str, object]:
     with Session(request.app.state.database_engine) as session:
-        playlist = session.get(Playlist, playlist_id)
-        if playlist is None or playlist.migration_id != migration_id:
-            raise ApiError(404, "migration_collection_not_found")
-        positions = session.execute(
-            select(PlaylistItem, Track, Match)
-            .outerjoin(Track, Track.id == PlaylistItem.track_id)
-            .outerjoin(
-                Match,
-                and_(
-                    Match.migration_id == migration_id,
-                    Match.track_id == PlaylistItem.track_id,
-                ),
+        condition = and_(Match.migration_id == migration_id, Match.track_id == Track.id)
+        if playlist_id is not None:
+            playlist = session.get(Playlist, playlist_id)
+            if playlist is None or playlist.migration_id != migration_id:
+                raise ApiError(404, "migration_collection_not_found")
+            rows = (
+                select(Track, Match, PlaylistItem)
+                .select_from(PlaylistItem)
+                .outerjoin(Track, Track.id == PlaylistItem.track_id)
+                .outerjoin(Match, condition)
+                .where(PlaylistItem.playlist_id == playlist_id)
             )
-            .where(PlaylistItem.playlist_id == playlist_id)
-            .order_by(PlaylistItem.position)
-            .offset(offset)
-            .limit(limit)
+            source_order = PlaylistItem.position
+            default_status = "all"
+        else:
+            if session.get(Migration, migration_id) is None:
+                raise ApiError(404, "migration_not_found")
+            snapshot_tracks = (
+                select(PlaylistItem.track_id)
+                .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
+                .where(Playlist.migration_id == migration_id)
+            )
+            rows = (
+                select(Track, Match)
+                .outerjoin(Match, condition)
+                .where(Track.id.in_(snapshot_tracks))
+            )
+            source_order = Track.id
+            default_status = "attention"
+        rows = _filter_tracks(rows, status or default_status, q)
+        # Exclude candidate JSON and source metadata from the count query.
+        total = session.scalar(
+            select(func.count()).select_from(
+                rows.with_only_columns(Track.id).subquery()
+            )
         )
-        return {
-            "offset": offset,
-            "limit": limit,
-            "items": [
-                {
-                    "position": position.position,
-                    "added_at": position.added_at,
-                    "available": position.available,
-                    "source_album_id": position.source_album_id,
-                    "match": match_summary(match) if match else None,
-                    "track": {
-                        "id": track.id,
-                        "source_id": track.source_id,
-                        "title": track.title,
-                        "artists": track.artists,
-                        "album": track.album,
-                        "duration_ms": track.duration_ms,
-                        "isrc": track.isrc,
-                        **track.source_metadata,
-                    }
-                    if track
-                    else None,
-                }
-                for position, track, match in positions
-            ],
-        }
+        if sort != "source":
+            score = (
+                Match.confidence.asc()
+                if sort == "score_asc"
+                else Match.confidence.desc()
+            )
+            rows = rows.order_by(score.nulls_last())
+        items = []
+        for row in session.execute(
+            rows.order_by(source_order).offset(offset).limit(limit)
+        ):
+            track, match = row[:2]
+            item = {
+                "match": match_summary(match) if match else None,
+                "track": track_summary(track) if track else None,
+            }
+            if playlist_id is not None:
+                position = row[2]
+                item.update(
+                    position=position.position,
+                    added_at=position.added_at,
+                    available=position.available,
+                    source_album_id=position.source_album_id,
+                )
+            items.append(item)
+        return {"offset": offset, "limit": limit, "total": total, "items": items}

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -5,12 +7,19 @@ class Artist(BaseModel):
     name: str
 
 
+class Image(BaseModel):
+    url: str
+
+
 class Album(BaseModel):
     name: str | None = None
+    images: list[Image] | None = None
 
 
 class SpotifyTrack(BaseModel):
     id: str | None = None
+    type: Literal["track"] | None = None
+    is_local: bool = False
     album: Album | None = None
     explicit: bool | None = None
     name: str | None = None

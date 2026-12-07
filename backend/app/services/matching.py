@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict
+from typing import TypedDict
 
 from sqlalchemy import Engine, Select, func, select
 from sqlalchemy.dialects.sqlite import insert
@@ -8,12 +9,18 @@ from sqlalchemy.orm import Session
 
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.matching.normalizer import normalize_track
-from app.matching.scorer import MatchThresholds, MatchTrack
+from app.matching.scorer import (
+    CandidateAssessment,
+    MatchStatus,
+    MatchThresholds,
+    MatchTrack,
+)
 from app.matching.search import SearchOutcome, SearchReader, search_candidates
 from app.providers.spotify import SpotifyError
+from app.providers.spotify_search import SpotifyTrack
 
 _BATCH_SIZE = 50
-_MAX_SAVED_CANDIDATES = 5
+MAX_SAVED_CANDIDATES = 5
 WAIT_STATES = {
     "spotify_rate_limited": "WAITING_RATE_LIMIT",
     "spotify_quota_exceeded": "WAITING_QUOTA",
@@ -47,7 +54,7 @@ def pending_count(session: Session, migration_id: int) -> int:
     )
 
 
-def _source(track: Track) -> MatchTrack:
+def source_track(track: Track) -> MatchTrack:
     metadata = track.source_metadata
     version = metadata.get("version")
     explicit = metadata.get("explicit")
@@ -64,57 +71,86 @@ def _source(track: Track) -> MatchTrack:
     )
 
 
-def _save_outcome(
-    session: Session, migration_id: int, track_id: int, outcome: SearchOutcome
-) -> None:
+def track_summary(track: Track) -> dict[str, object]:
+    return {
+        "id": track.id,
+        "source_id": track.source_id,
+        "title": track.title,
+        "artists": track.artists,
+        "album": track.album,
+        "duration_ms": track.duration_ms,
+        "isrc": track.isrc,
+        **track.source_metadata,
+    }
+
+
+def candidate_summary(
+    track: SpotifyTrack, assessment: CandidateAssessment
+) -> dict[str, object]:
+    track_id = assessment.candidate.id
+    candidate = track.summary()
+    candidate.update(
+        is_playable=assessment.candidate.available,
+        uri=track.uri or f"spotify:track:{track_id}",
+        url=track.external_urls.get("spotify")
+        or f"https://open.spotify.com/track/{track_id}",
+        album=track.album.name if track.album else None,
+        cover_url=track.album.images[0].url
+        if track.album and track.album.images
+        else None,
+        versions=sorted(assessment.candidate.track.normalized.versions),
+        score=assessment.score,
+        criteria=[asdict(criterion) for criterion in assessment.criteria],
+        reasons=assessment.reasons,
+        auto_blockers=assessment.auto_blockers,
+    )
+    return candidate
+
+
+class MatchFields(TypedDict):
+    status: MatchStatus
+    target_track_id: str | None
+    confidence: float | None
+    candidates: list[dict[str, object]]
+    error_message: str | None
+    reasons: list[str]
+    search_attempts: int
+
+
+def outcome_fields(outcome: SearchOutcome) -> MatchFields:
     result = outcome.match
     ranked = sorted(
         result.candidates,
         key=lambda item: (item.candidate.id != result.selected_id, not item.plausible),
     )
-    candidates = []
-    for item in ranked[:_MAX_SAVED_CANDIDATES]:
-        track = outcome.tracks_by_id[item.candidate.id]
-        candidate = track.summary()
-        candidate.update(
-            uri=track.uri or f"spotify:track:{item.candidate.id}",
-            url=track.external_urls.get("spotify")
-            or f"https://open.spotify.com/track/{item.candidate.id}",
-            score=item.score,
-            criteria=[asdict(criterion) for criterion in item.criteria],
-            reasons=item.reasons,
-            auto_blockers=item.auto_blockers,
-        )
-        candidates.append(candidate)
-    best_score = next((item.score for item in ranked if item.plausible), None)
+    return {
+        "status": result.status,
+        "target_track_id": result.selected_id,
+        "confidence": next((item.score for item in ranked if item.plausible), None),
+        "candidates": [
+            candidate_summary(outcome.tracks_by_id[item.candidate.id], item)
+            for item in ranked[:MAX_SAVED_CANDIDATES]
+        ],
+        "error_message": result.lookup_error,
+        "reasons": list(result.reasons),
+        "search_attempts": outcome.attempts,
+    }
 
+
+def _save_outcome(
+    session: Session, migration_id: int, track_id: int, outcome: SearchOutcome
+) -> None:
+    fields = outcome_fields(outcome)
     statement = insert(Match).values(
         migration_id=migration_id,
         track_id=track_id,
-        status=result.status,
-        target_track_id=result.selected_id,
-        confidence=best_score,
-        candidates=candidates,
         manually_selected=False,
-        error_message=result.lookup_error,
-        reasons=list(result.reasons),
-        search_attempts=outcome.attempts,
+        **fields,
     )
     session.execute(
         statement.on_conflict_do_update(
             index_elements=["migration_id", "track_id"],
-            set_={
-                field: getattr(statement.excluded, field)
-                for field in (
-                    "status",
-                    "target_track_id",
-                    "confidence",
-                    "candidates",
-                    "error_message",
-                    "reasons",
-                    "search_attempts",
-                )
-            },
+            set_={field: statement.excluded[field] for field in fields},
             where=waiting_match() & Match.manually_selected.is_(False),
         )
     )
@@ -146,7 +182,10 @@ def run_matching(
             if not begin_track(track.id):
                 return False
             outcome = search_candidates(
-                reader, _source(track), max_attempts=max_attempts, thresholds=thresholds
+                reader,
+                source_track(track),
+                max_attempts=max_attempts,
+                thresholds=thresholds,
             )
             error = outcome.error
             should_stop = error is not None and (
@@ -165,6 +204,7 @@ def run_matching(
 
 def match_summary(match: Match) -> dict[str, object]:
     return {
+        "id": match.id,
         "status": match.status,
         "target_track_id": match.target_track_id,
         "confidence": match.confidence,

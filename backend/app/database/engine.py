@@ -24,6 +24,12 @@ def create_database_engine(database_url: str | None = None) -> Engine:
 
     @event.listens_for(engine, "connect")
     def configure_sqlite(connection: Connection, _record: object) -> None:
+        connection.create_function(
+            "casefold",
+            1,
+            lambda value: value.casefold() if isinstance(value, str) else None,
+            deterministic=True,
+        )
         # These PRAGMAs must run outside a transaction on each physical connection.
         connection.autocommit = True
         cursor = connection.cursor()

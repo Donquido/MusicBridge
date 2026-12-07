@@ -64,29 +64,29 @@ def _queries(source: MatchTrack) -> list[str]:
     return list(dict.fromkeys(query for query in queries if query))
 
 
+def spotify_candidate(track: SpotifyTrack, track_id: str) -> Candidate:
+    return Candidate(
+        track_id,
+        MatchTrack(
+            normalize_track(
+                title=track.name,
+                artists=[artist.name for artist in track.artists],
+                duration=track.duration_ms,
+                explicit=track.explicit,
+            ),
+            album=track.album.name if track.album else None,
+            isrc=track.isrc,
+        ),
+        False if track.restrictions or track.is_local else track.is_playable,
+    )
+
+
 def _assess(
     source: MatchTrack, tracks: dict[str, SpotifyTrack], thresholds: MatchThresholds
 ) -> MatchResult:
-    candidates = []
-    for track in tracks.values():
-        if not track.id:
-            continue
-        candidates.append(
-            Candidate(
-                track.id,
-                MatchTrack(
-                    normalize_track(
-                        title=track.name,
-                        artists=[artist.name for artist in track.artists],
-                        duration=track.duration_ms,
-                        explicit=track.explicit,
-                    ),
-                    album=track.album.name if track.album else None,
-                    isrc=track.isrc,
-                ),
-                False if track.restrictions else track.is_playable,
-            )
-        )
+    candidates = [
+        spotify_candidate(track, track_id) for track_id, track in tracks.items()
+    ]
     return classify_matches(source, candidates, thresholds=thresholds)
 
 
@@ -96,11 +96,13 @@ def search_candidates(
     *,
     max_attempts: int,
     thresholds: MatchThresholds,
+    query: str | None = None,
 ) -> SearchOutcome:
     """Search successive variants, sharing one HTTP budget across pages and retries."""
     budget = RequestBudget(max_attempts)
     # Explore each query's first page before spending budget on more of the same query.
-    pages = deque((query, 0) for query in _queries(source))
+    queries = (query,) if query is not None else _queries(source)
+    pages = deque((variant, 0) for variant in queries)
     tracks: dict[str, SpotifyTrack] = {}
     seen_uris: set[str] = set()
     assessment = _assess(source, tracks, thresholds)
