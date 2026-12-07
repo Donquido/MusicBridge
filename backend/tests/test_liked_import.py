@@ -195,7 +195,7 @@ def test_confirmation_queues_unique_uris_and_uses_batches_of_40_and_1(
     assert upstream.call_count == 4
 
 
-def test_preexisting_likes_are_skipped_and_other_destinations_stay_pending(
+def test_preexisting_likes_are_skipped_before_creating_the_planned_playlists(
     api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     seed(api, [1, 2, 1], include_playlist=True)
@@ -203,6 +203,8 @@ def test_preexisting_likes_are_skipped_and_other_destinations_stay_pending(
     upstream.side_effect = [
         httpx.Response(200, json=[True, False]),
         httpx.Response(200),
+        httpx.Response(201, json={"id": "P" * 22}),
+        httpx.Response(201, json={"id": "Q" * 22}),
     ]
     assert api.post(IMPORT, json=payload).status_code == 200
     wait_for_migration(api, 1, "READY")
@@ -212,9 +214,11 @@ def test_preexisting_likes_are_skipped_and_other_destinations_stay_pending(
     assert existing["initially_saved"] is True
     assert existing["save_attempts"] == 0 and existing["imported_at"] is None
     assert added["initially_saved"] is False
-    assert uris(upstream.call_args.args[0]) == [uri(2)]
+    requests = [call.args[0] for call in upstream.call_args_list]
+    assert uris(requests[1]) == [uri(2)]
+    assert [req.url.path for req in requests[2:]] == ["/v1/me/playlists"] * 2
     assert api.post(IMPORT, json=payload).json()["status"] == "READY"
-    assert upstream.call_count == 2
+    assert upstream.call_count == 4
 
 
 @pytest.mark.parametrize(

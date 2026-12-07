@@ -2,13 +2,15 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import Select, and_, func, select
 from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
+from app.api.spotify_auth import spotify_read_session
 from app.database.models import (
+    WAITING_PLAYLIST_RESOLUTION,
     ImportItem,
     Match,
     Migration,
@@ -27,6 +29,12 @@ from app.services.import_plan import (
 from app.services.liked_import import liked_items_for, queue_liked_import
 from app.services.matching import match_summary, pending_count, track_summary
 from app.services.migration_worker import Action
+from app.services.playlist_creation import (
+    SKIPPED,
+    UNCERTAIN,
+    bind_created_playlist,
+    queue_playlist_creation,
+)
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
 
@@ -86,6 +94,19 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
                 "source_collection_id": playlist.source_playlist_id,
                 "name": playlist.name,
                 "description": playlist.description,
+                "target_playlist_id": playlist.target_playlist_id,
+                "target_playlist_url": (
+                    f"https://open.spotify.com/playlist/{playlist.target_playlist_id}"
+                    if playlist.target_playlist_id
+                    else None
+                ),
+                "creation_status": playlist.creation_status,
+                "creation_attempted_at": (
+                    playlist.creation_attempted_at.replace(tzinfo=UTC)
+                    if playlist.creation_attempted_at
+                    else None
+                ),
+                "creation_error": playlist.creation_error,
                 "track_count": count,
                 "source_count": playlist.source_count
                 if playlist.source_count is not None
@@ -239,14 +260,95 @@ def confirm_import(
     with worker.write() as session:
         migration = _import_migration(session, migration_id)
         saved = _confirm_plan(session, migration, confirmation)
-        queued = migration.status == "READY" and queue_liked_import(
-            session, migration, saved.plan
+        queued = migration.status == "READY" and (
+            queue_liked_import(session, migration, saved.plan)
+            or queue_playlist_creation(session, migration, saved.plan)
         )
         result = summarize_import(
             saved.plan, saved.preview_token, status=migration.status, confirmed=True
         )
     if queued:
         worker.wake()
+    return result
+
+
+class ConfirmCreatedPlaylist(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["confirm"]
+    target_playlist_id: str = Field(pattern=spotify.PLAYLIST_ID_PATTERN)
+    created_by_attempt: Literal[True]
+
+
+class SkipPlaylistCreation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["skip"]
+
+
+def _unresolved_playlist(
+    session: Session, migration_id: int, playlist_id: int
+) -> tuple[Migration, Playlist, ConfirmedImport]:
+    migration = _import_migration(session, migration_id)
+    row = session.get(Playlist, playlist_id)
+    if row is None or row.migration_id != migration_id:
+        raise ApiError(404, "migration_collection_not_found")
+    if (
+        migration.status != WAITING_PLAYLIST_RESOLUTION
+        or row.creation_status != UNCERTAIN
+        or migration.confirmed_import is None
+    ):
+        raise ApiError(409, "playlist_creation_not_waiting")
+    saved = ConfirmedImport.model_validate(migration.confirmed_import)
+    if saved.plan.target_connection_id != migration.target_connection_id or not any(
+        collection.playlist_id == row.id
+        and any(
+            destination.kind == "private_playlist"
+            for destination in collection.destinations
+        )
+        for collection in saved.plan.collections
+    ):
+        raise ApiError(409, "playlist_creation_plan_invalid")
+    return migration, row, saved
+
+
+@router.post("/{migration_id}/playlists/{playlist_id}/resolve")
+def resolve_playlist_creation(
+    migration_id: int,
+    playlist_id: int,
+    resolution: Annotated[
+        ConfirmCreatedPlaylist | SkipPlaylistCreation, Field(discriminator="action")
+    ],
+    request: Request,
+) -> dict[str, object]:
+    worker = request.app.state.migration_worker
+    if not worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+
+    if isinstance(resolution, ConfirmCreatedPlaylist):
+        with Session(request.app.state.database_engine) as session:
+            _, _, saved = _unresolved_playlist(session, migration_id, playlist_id)
+        with spotify_read_session(saved.plan.target_connection_id, request) as reader:
+            if reader.account_id != saved.plan.target_account_id:
+                raise spotify.ReauthorizationRequired
+            reader.verify_private_playlist(resolution.target_playlist_id)
+
+    with worker.write() as session:
+        migration, row, saved = _unresolved_playlist(session, migration_id, playlist_id)
+        if isinstance(resolution, ConfirmCreatedPlaylist):
+            connection = active_connection(session, saved.plan.target_connection_id)
+            if (
+                connection.provider != spotify.PROVIDER
+                or connection.external_user_id != saved.plan.target_account_id
+            ):
+                raise spotify.ReauthorizationRequired
+            bind_created_playlist(session, row, resolution.target_playlist_id)
+        else:
+            row.creation_status = SKIPPED
+        migration.status = "IMPORTING"
+        migration.error_message = None
+        result = _snapshot(session, migration)
+    worker.wake()
     return result
 
 

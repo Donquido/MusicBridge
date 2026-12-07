@@ -91,8 +91,12 @@ class TokenResponse(BaseModel):
     expires_in: int = Field(gt=0)
 
 
+PLAYLIST_ID_PATTERN = r"^[A-Za-z0-9]{22}$"
+
+
 class Account(BaseModel):
     account_id: str = Field(min_length=1)
+    id: str | None = None
     display_name: str | None = None
 
 

@@ -8,7 +8,7 @@ from time import monotonic, time
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
-from pydantic import StrictBool, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, StrictBool, TypeAdapter, ValidationError
 from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from app.database.queries import read_credentials, save_connection
 from app.providers.spotify import (
     CALLBACK_PATH,
     LIBRARY_BATCH_SIZE,
+    PLAYLIST_ID_PATTERN,
     PROVIDER,
     AccessTokenRejected,
     Account,
@@ -29,6 +30,7 @@ from app.providers.spotify import (
     SpotifyClient,
     SpotifyError,
     Tokens,
+    WriteOutcomeUnknown,
 )
 
 router = APIRouter(tags=["connections"])
@@ -242,24 +244,76 @@ class SpotifySession:
             )
         return saved
 
-    def save_liked_tracks(self, uris: list[str]) -> None:
-        params = _library_params(uris)
-
-        def save() -> None:
+    def _write(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        json: dict[str, object] | None = None,
+    ) -> httpx.Response:
+        def send() -> httpx.Response:
             self._ensure_connected()
-            self.client.api_request(
-                "PUT", "/me/library", self.tokens.access_token, params=params
+            return self.client.api_request(
+                method, path, self.tokens.access_token, params=params, json=json
             )
 
         if self.tokens.expires_at > time():
             try:
-                save()
-                return
+                return send()
             except AccessTokenRejected:
                 # A rejected request did not write. Refresh once and verify the account.
                 pass
         self._refresh_profile()
-        save()
+        return send()
+
+    def save_liked_tracks(self, uris: list[str]) -> None:
+        self._write("PUT", "/me/library", params=_library_params(uris))
+
+    def create_private_playlist(self, name: str, description: str | None) -> str:
+        payload: dict[str, object] = {"name": name, "public": False}
+        if description is not None:
+            payload["description"] = description
+        response = self._write("POST", "/me/playlists", json=payload)
+        try:
+            created = PlaylistIdentity.model_validate_json(response.content)
+        except ValidationError:
+            raise WriteOutcomeUnknown(
+                502, upstream_status=response.status_code
+            ) from None
+        if response.status_code != 201 or created.public is True:
+            raise WriteOutcomeUnknown(502, upstream_status=response.status_code)
+        return created.id
+
+    def verify_private_playlist(self, playlist_id: str) -> None:
+        account = self.profile()
+        if not account.id:
+            raise SpotifyError(502, "spotify_invalid_response")
+        response = self.get(
+            f"/playlists/{playlist_id}", {"fields": "id,owner(id),public"}
+        )
+        try:
+            playlist = PlaylistIdentity.model_validate_json(response.content)
+        except ValidationError:
+            raise SpotifyError(502, "spotify_invalid_response") from None
+        if (
+            playlist.id != playlist_id
+            or playlist.public is not False
+            or playlist.owner is None
+            or playlist.owner.id != account.id
+        ):
+            raise ApiError(409, "spotify_playlist_not_owned_private")
+        self._ensure_connected()
+
+
+class PlaylistOwner(BaseModel):
+    id: str
+
+
+class PlaylistIdentity(BaseModel):
+    id: str = Field(pattern=PLAYLIST_ID_PATTERN)
+    public: StrictBool | None = None
+    owner: PlaylistOwner | None = None
 
 
 _SAVED_ITEMS = TypeAdapter(list[StrictBool])

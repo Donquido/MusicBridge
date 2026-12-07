@@ -43,6 +43,9 @@ def api(
 ) -> Iterator[TestClient]:
     # Exercise plan confirmation independently of the liked-items executor.
     monkeypatch.setattr("app.api.migrations.queue_liked_import", lambda *args: False)
+    monkeypatch.setattr(
+        "app.api.migrations.queue_playlist_creation", lambda *args: False
+    )
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'import.db'}")
     monkeypatch.setenv("APP_PORT", "8080")
     command.upgrade(Config(str(ALEMBIC_INI)), "head")

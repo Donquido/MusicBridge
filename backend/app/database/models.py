@@ -39,6 +39,9 @@ class Connection(Base):
     )
 
 
+WAITING_PLAYLIST_RESOLUTION = "WAITING_PLAYLIST_RESOLUTION"
+
+
 ACTIVE_MIGRATION_STATES = (
     "FETCHING",
     "MATCHING",
@@ -46,6 +49,7 @@ ACTIVE_MIGRATION_STATES = (
     "PAUSED",
     "WAITING_RATE_LIMIT",
     "WAITING_QUOTA",
+    WAITING_PLAYLIST_RESOLUTION,
 )
 ACTIVE_SLOT_SQL = (
     f"CASE WHEN status IN ({', '.join(map(repr, ACTIVE_MIGRATION_STATES))}) THEN 1 END"
@@ -115,6 +119,9 @@ class Playlist(Base):
     migration_id: Mapped[int] = mapped_column(ForeignKey("migrations.id"))
     source_playlist_id: Mapped[str | None]
     target_playlist_id: Mapped[str | None]
+    creation_status: Mapped[str | None]
+    creation_attempted_at: Mapped[datetime | None]
+    creation_error: Mapped[str | None]
     name: Mapped[str]
     description: Mapped[str | None]
     status: Mapped[str]

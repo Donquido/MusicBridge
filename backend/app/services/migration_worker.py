@@ -16,7 +16,12 @@ from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession
 from app.config import Settings
 from app.database.credentials import CredentialError
-from app.database.models import ACTIVE_MIGRATION_STATES, Match, Migration
+from app.database.models import (
+    ACTIVE_MIGRATION_STATES,
+    WAITING_PLAYLIST_RESOLUTION,
+    Match,
+    Migration,
+)
 from app.database.queries import read_credentials
 from app.logging_config import logger
 from app.matching.search import SearchReader
@@ -24,6 +29,10 @@ from app.providers import spotify, yandex
 from app.services.import_plan import ConfirmedImport
 from app.services.liked_import import run_liked_import
 from app.services.matching import WAIT_STATES, run_matching
+from app.services.playlist_creation import (
+    recover_playlist_creations,
+    run_playlist_creation,
+)
 from app.services.source_snapshot import run_source
 
 Action = Literal["start", "pause", "resume", "cancel", "retry"]
@@ -74,6 +83,7 @@ class MigrationWorker:
         try:
             columns = schema.get_columns("migrations")
             import_columns = schema.get_columns("import_items")
+            playlist_columns = schema.get_columns("playlists")
         except NoSuchTableError:
             return
         if not {"phase", "confirmed_import"} <= {column["name"] for column in columns}:
@@ -82,7 +92,10 @@ class MigrationWorker:
             column["name"] for column in import_columns
         }:
             return
+        if not any(column["name"] == "creation_status" for column in playlist_columns):
+            return
         with self.write() as session:
+            recover_playlist_creations(session)
             session.execute(
                 update(Migration)
                 .where(Migration.status.in_(RUNNING))
@@ -121,7 +134,11 @@ class MigrationWorker:
     @staticmethod
     def _transition(session: Session, migration: Migration, action: Action) -> None:
         state = migration.status
-        if action == "pause" and state in ACTIVE_MIGRATION_STATES and state != "PAUSED":
+        if (
+            action == "pause"
+            and state in ACTIVE_MIGRATION_STATES
+            and state not in ("PAUSED", WAITING_PLAYLIST_RESOLUTION)
+        ):
             migration.status = "PAUSED"
             return
         if action == "cancel" and state in (
@@ -240,7 +257,7 @@ class MigrationWorker:
             return
         try:
             if migration.phase == "IMPORTING":
-                self._import_likes(migration, can_run)
+                self._run_import(migration, can_run)
             elif migration.phase == "FETCHING":
                 with Session(self.engine) as session:
                     source = active_connection(session, migration.source_connection_id)
@@ -293,7 +310,7 @@ class MigrationWorker:
         except Exception:  # noqa: BLE001 - keep the worker alive without logging secrets
             self._fail(migration_id, "migration_internal_error")
 
-    def _import_likes(self, migration: Migration, can_run: Callable[[], bool]) -> None:
+    def _run_import(self, migration: Migration, can_run: Callable[[], bool]) -> None:
         with Session(self.engine) as session:
             confirmed = session.get_one(Migration, migration.id).confirmed_import
         if confirmed is None:
@@ -303,22 +320,31 @@ class MigrationWorker:
             plan.migration_id != migration.id
             or plan.target_connection_id != migration.target_connection_id
         ):
-            raise ApiError(409, "liked_import_plan_invalid")
-        if run_liked_import(
+            raise ApiError(409, "import_plan_invalid")
+        if not run_liked_import(
             self.engine,
             plan,
             open_reader=self.open_reader,
             can_run=can_run,
             write=self.write,
         ):
-            has_playlists = any(
-                destination.kind == "private_playlist"
-                for collection in plan.collections
-                for destination in collection.destinations
-            )
-            self._advance(
-                migration.id, "IMPORTING", "READY" if has_playlists else "COMPLETED"
-            )
+            return
+        if not run_playlist_creation(
+            self.engine,
+            plan,
+            open_reader=self.open_reader,
+            can_run=can_run,
+            write=self.write,
+        ):
+            return
+        has_playlists = any(
+            destination.kind == "private_playlist"
+            for collection in plan.collections
+            for destination in collection.destinations
+        )
+        self._advance(
+            migration.id, "IMPORTING", "READY" if has_playlists else "COMPLETED"
+        )
 
     def _advance(self, migration_id: int, old: str, new: str) -> None:
         with self.write() as session:
@@ -336,6 +362,8 @@ class MigrationWorker:
         self, migration_id: int, code: str, retry_after: int | None = None
     ) -> None:
         with self.write() as session:
+            if session.get_one(Migration, migration_id).phase == "IMPORTING":
+                recover_playlist_creations(session, migration_id)
             self._record_failure(session, migration_id, code, retry_after)
 
     @staticmethod
