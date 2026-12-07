@@ -23,7 +23,7 @@ REJECTED = "CREATION_FAILED"
 UNKNOWN_OUTCOME = "spotify_playlist_creation_unknown"
 
 
-def _private_destinations(plan: ImportPlan) -> dict[int, Destination]:
+def private_destinations(plan: ImportPlan) -> dict[int, Destination]:
     return {
         collection.playlist_id: destination
         for collection in plan.collections
@@ -33,7 +33,7 @@ def _private_destinations(plan: ImportPlan) -> dict[int, Destination]:
 
 
 def _pending_playlists(session: Session, plan: ImportPlan) -> dict[int, Destination]:
-    destinations = _private_destinations(plan)
+    destinations = private_destinations(plan)
     if not destinations:
         return {}
     rows = {

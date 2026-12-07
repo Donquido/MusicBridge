@@ -47,6 +47,11 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Mock:
 def api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: Mock
 ) -> Iterator[TestClient]:
+    # Isolate playlist creation, including the manual resolution commands.
+    monkeypatch.setattr(
+        "app.services.migration_worker.run_playlist_filling",
+        lambda *args, **kwargs: True,
+    )
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'create.db'}")
     monkeypatch.setenv("APP_PORT", "8080")
     monkeypatch.setenv("SPOTIFY_CLIENT_ID", "mock-client")
@@ -166,14 +171,14 @@ def test_creation_persists_attempt_then_sends_exact_metadata_once_per_destinatio
 
     upstream.side_effect = create
     assert api.post(IMPORT, json=payload).json()["status"] == "IMPORTING"
-    result = wait_for_migration(api, 1, "READY")
+    result = wait_for_migration(api, 1, "COMPLETED")
     assert [row["creation_status"] for row in result["collections"]] == ["CREATED"] * 3
     assert [row["target_playlist_id"] for row in result["collections"]] == ids
     assert (
         result["collections"][0]["target_playlist_url"]
         == f"https://open.spotify.com/playlist/{TARGET}"
     )
-    assert api.post(IMPORT, json=payload).json()["status"] == "READY"
+    assert api.post(IMPORT, json=payload).json()["status"] == "COMPLETED"
     assert upstream.call_count == 3
 
 
@@ -206,7 +211,7 @@ def test_unconfirmed_response_waits_for_manual_decision_without_repeating_post(
 
     upstream.side_effect = [spotify_profile(), spotify_playlist(), created(OTHER)]
     assert api.post(RESOLVE, json=manual_confirmation()).status_code == 200
-    state = wait_for_migration(api, 1, "READY")
+    state = wait_for_migration(api, 1, "COMPLETED")
     assert [row["target_playlist_id"] for row in state["collections"]] == [
         TARGET,
         OTHER,
@@ -246,7 +251,7 @@ def test_recovery_after_restart_stays_blocked_until_user_skips(
 
         upstream.side_effect = [created(OTHER)]
         assert restarted.post(RESOLVE, json={"action": "skip"}).status_code == 200
-        state = wait_for_migration(restarted, 1, "READY")
+        state = wait_for_migration(restarted, 1, "COMPLETED")
         first_row, second_row = state["collections"]
         assert first_row["creation_status"] == "CREATION_SKIPPED"
         assert first_row["target_playlist_id"] is None
@@ -315,7 +320,7 @@ def test_repeated_confirmation_while_spotify_is_creating_does_not_send_another_p
         upstream.assert_called_once()
     finally:
         release.set()
-    wait_for_migration(api, 1, "READY")
+    wait_for_migration(api, 1, "COMPLETED")
     upstream.assert_called_once()
 
 
@@ -331,7 +336,7 @@ def test_definitive_quota_rejection_can_resume_without_manual_binding(
     state = wait_for_migration(api, 1, "WAITING_QUOTA")
     assert state["collections"][0]["creation_status"] == "CREATION_FAILED"
     assert api.post(f"{MIGRATION}/resume").status_code == 202
-    state = wait_for_migration(api, 1, "READY")
+    state = wait_for_migration(api, 1, "COMPLETED")
     assert state["collections"][0]["target_playlist_id"] == TARGET
     assert upstream.call_count == 2
 

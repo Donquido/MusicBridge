@@ -196,8 +196,12 @@ def test_confirmation_queues_unique_uris_and_uses_batches_of_40_and_1(
 
 
 def test_preexisting_likes_are_skipped_before_creating_the_planned_playlists(
-    api: TestClient, upstream: Mock, wait_for_migration
+    api: TestClient, upstream: Mock, wait_for_migration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "app.services.migration_worker.run_playlist_filling",
+        lambda *args, **kwargs: True,
+    )
     seed(api, [1, 2, 1], include_playlist=True)
     payload = confirmation(api, copy=True)
     upstream.side_effect = [
@@ -207,7 +211,7 @@ def test_preexisting_likes_are_skipped_before_creating_the_planned_playlists(
         httpx.Response(201, json={"id": "Q" * 22}),
     ]
     assert api.post(IMPORT, json=payload).status_code == 200
-    wait_for_migration(api, 1, "READY")
+    wait_for_migration(api, 1, "COMPLETED")
     log = journal(api)
     assert log["counts"] == {"ALREADY_SAVED": 1, "SAVED": 1}
     existing, added = log["items"]
@@ -217,7 +221,7 @@ def test_preexisting_likes_are_skipped_before_creating_the_planned_playlists(
     requests = [call.args[0] for call in upstream.call_args_list]
     assert uris(requests[1]) == [uri(2)]
     assert [req.url.path for req in requests[2:]] == ["/v1/me/playlists"] * 2
-    assert api.post(IMPORT, json=payload).json()["status"] == "READY"
+    assert api.post(IMPORT, json=payload).json()["status"] == "COMPLETED"
     assert upstream.call_count == 4
 
 

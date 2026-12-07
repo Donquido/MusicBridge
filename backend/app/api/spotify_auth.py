@@ -21,7 +21,9 @@ from app.database.queries import read_credentials, save_connection
 from app.providers.spotify import (
     CALLBACK_PATH,
     LIBRARY_BATCH_SIZE,
+    PLAYLIST_ADD_LIMIT,
     PLAYLIST_ID_PATTERN,
+    PLAYLIST_PAGE_LIMIT,
     PROVIDER,
     AccessTokenRejected,
     Account,
@@ -304,6 +306,69 @@ class SpotifySession:
         ):
             raise ApiError(409, "spotify_playlist_not_owned_private")
         self._ensure_connected()
+
+    def playlist_snapshot(self, playlist_id: str) -> str:
+        response = self.get(f"/playlists/{playlist_id}", {"fields": "snapshot_id"})
+        try:
+            return PlaylistSnapshot.model_validate_json(response.content).snapshot_id
+        except ValidationError:
+            raise SpotifyError(
+                502, "spotify_invalid_response", upstream_status=response.status_code
+            ) from None
+
+    def playlist_items_page(self, playlist_id: str, offset: int) -> "PlaylistItemsPage":
+        response = self.get(
+            f"/playlists/{playlist_id}/items",
+            {
+                "fields": "offset,total,next,items(item(uri))",
+                "limit": str(PLAYLIST_PAGE_LIMIT),
+                "offset": str(offset),
+            },
+        )
+        try:
+            return PlaylistItemsPage.model_validate_json(response.content)
+        except ValidationError:
+            raise SpotifyError(
+                502, "spotify_invalid_response", upstream_status=response.status_code
+            ) from None
+
+    def add_playlist_items(
+        self, playlist_id: str, uris: list[str], position: int
+    ) -> str:
+        if not 1 <= len(uris) <= PLAYLIST_ADD_LIMIT:
+            raise ValueError("Invalid Spotify playlist batch size")
+        response = self._write(
+            "POST",
+            f"/playlists/{playlist_id}/items",
+            json={"uris": uris, "position": position},
+        )
+        if response.status_code != 201:
+            raise WriteOutcomeUnknown(502, upstream_status=response.status_code)
+        try:
+            return PlaylistSnapshot.model_validate_json(response.content).snapshot_id
+        except ValidationError:
+            raise WriteOutcomeUnknown(
+                502, upstream_status=response.status_code
+            ) from None
+
+
+class PlaylistSnapshot(BaseModel):
+    snapshot_id: str = Field(min_length=1)
+
+
+class PlaylistItemURI(BaseModel):
+    uri: str
+
+
+class PlaylistItemEntry(BaseModel):
+    item: PlaylistItemURI | None
+
+
+class PlaylistItemsPage(BaseModel):
+    offset: int = Field(ge=0, strict=True)
+    total: int = Field(ge=0, strict=True)
+    next: str | None
+    items: list[PlaylistItemEntry] = Field(max_length=PLAYLIST_PAGE_LIMIT)
 
 
 class PlaylistOwner(BaseModel):

@@ -33,6 +33,7 @@ from app.services.playlist_creation import (
     recover_playlist_creations,
     run_playlist_creation,
 )
+from app.services.playlist_filling import run_playlist_filling
 from app.services.source_snapshot import run_source
 
 Action = Literal["start", "pause", "resume", "cancel", "retry"]
@@ -88,11 +89,13 @@ class MigrationWorker:
             return
         if not {"phase", "confirmed_import"} <= {column["name"] for column in columns}:
             return
-        if not {"track_uri", "batch_index"} <= {
+        if not {"track_uri", "batch_index", "target_position"} <= {
             column["name"] for column in import_columns
         }:
             return
-        if not any(column["name"] == "creation_status" for column in playlist_columns):
+        if not {"creation_status", "filled_at", "fill_snapshot_id"} <= {
+            column["name"] for column in playlist_columns
+        }:
             return
         with self.write() as session:
             recover_playlist_creations(session)
@@ -337,14 +340,14 @@ class MigrationWorker:
             write=self.write,
         ):
             return
-        has_playlists = any(
-            destination.kind == "private_playlist"
-            for collection in plan.collections
-            for destination in collection.destinations
-        )
-        self._advance(
-            migration.id, "IMPORTING", "READY" if has_playlists else "COMPLETED"
-        )
+        if run_playlist_filling(
+            self.engine,
+            plan,
+            open_reader=self.open_reader,
+            can_run=can_run,
+            write=self.write,
+        ):
+            self._advance(migration.id, "IMPORTING", "COMPLETED")
 
     def _advance(self, migration_id: int, old: str, new: str) -> None:
         with self.write() as session:

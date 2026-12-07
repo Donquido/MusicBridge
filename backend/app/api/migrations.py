@@ -35,6 +35,7 @@ from app.services.playlist_creation import (
     bind_created_playlist,
     queue_playlist_creation,
 )
+from app.services.playlist_filling import playlist_items_for, queue_playlist_filling
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
 
@@ -107,6 +108,9 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
                     else None
                 ),
                 "creation_error": playlist.creation_error,
+                "filled_at": playlist.filled_at.replace(tzinfo=UTC)
+                if playlist.filled_at
+                else None,
                 "track_count": count,
                 "source_count": playlist.source_count
                 if playlist.source_count is not None
@@ -263,6 +267,7 @@ def confirm_import(
         queued = migration.status == "READY" and (
             queue_liked_import(session, migration, saved.plan)
             or queue_playlist_creation(session, migration, saved.plan)
+            or queue_playlist_filling(session, migration, saved.plan)
         )
         result = summarize_import(
             saved.plan, saved.preview_token, status=migration.status, confirmed=True
@@ -353,9 +358,10 @@ def resolve_playlist_creation(
 
 
 @router.get("/{migration_id}/import/items")
-def liked_import_items(
+def import_items(
     migration_id: int,
     request: Request,
+    playlist_id: Annotated[int | None, Query(gt=0)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> dict[str, object]:
@@ -363,7 +369,17 @@ def liked_import_items(
         raise ApiError(503, "migration_schema_unavailable")
     with Session(request.app.state.database_engine) as session:
         migration = _import_migration(session, migration_id)
-        criteria = liked_items_for(migration_id)
+        if playlist_id is None:
+            criteria = liked_items_for(migration_id)
+            order = ImportItem.id
+            destination = "liked_songs"
+        else:
+            playlist = session.get(Playlist, playlist_id)
+            if playlist is None or playlist.migration_id != migration_id:
+                raise ApiError(404, "migration_collection_not_found")
+            criteria = playlist_items_for(migration_id, playlist.target_playlist_id)
+            order = ImportItem.target_position
+            destination = "private_playlist"
         counts = dict(
             session.execute(
                 select(ImportItem.status, func.count())
@@ -374,7 +390,7 @@ def liked_import_items(
         items = session.scalars(
             select(ImportItem)
             .where(*criteria)
-            .order_by(ImportItem.id)
+            .order_by(order)
             .offset(offset)
             .limit(limit)
         )
@@ -388,7 +404,9 @@ def liked_import_items(
             "items": [
                 {
                     "match_id": item.match_id,
-                    "destination": "liked_songs",
+                    "destination": destination,
+                    "source_position": item.source_position,
+                    "target_position": item.target_position,
                     "uri": item.track_uri,
                     "batch_index": item.batch_index,
                     "initially_saved": item.initially_saved,

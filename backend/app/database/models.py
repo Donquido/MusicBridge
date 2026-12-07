@@ -122,6 +122,8 @@ class Playlist(Base):
     creation_status: Mapped[str | None]
     creation_attempted_at: Mapped[datetime | None]
     creation_error: Mapped[str | None]
+    fill_snapshot_id: Mapped[str | None]
+    filled_at: Mapped[datetime | None]
     name: Mapped[str]
     description: Mapped[str | None]
     status: Mapped[str]
@@ -208,6 +210,7 @@ class ImportItem(Base):
     match_id: Mapped[int]
     target_playlist_id: Mapped[str | None]
     source_position: Mapped[int | None]
+    target_position: Mapped[int | None]
     status: Mapped[str]
     imported_at: Mapped[datetime | None]
     error_message: Mapped[str | None]
@@ -232,3 +235,13 @@ Index(
     sqlite_where=ImportItem.target_playlist_id.is_(None),
 )
 Index("ix_import_items_batch", ImportItem.migration_id, ImportItem.batch_index)
+
+
+Index(
+    "uq_import_items_target_position",
+    ImportItem.migration_id,
+    ImportItem.target_playlist_id,
+    ImportItem.target_position,
+    unique=True,
+    sqlite_where=ImportItem.target_position.is_not(None),
+)

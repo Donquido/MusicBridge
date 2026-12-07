@@ -21,6 +21,8 @@ API_URL = "https://api.spotify.com/v1"
 PROFILE_URL = f"{API_URL}/me"
 MAX_INLINE_RATE_LIMIT_WAIT = 5
 LIBRARY_BATCH_SIZE = 40
+PLAYLIST_ADD_LIMIT = 100
+PLAYLIST_PAGE_LIMIT = 50
 TRANSIENT_ERRORS = (
     httpx.TimeoutException,
     httpx.NetworkError,
