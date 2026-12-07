@@ -11,6 +11,12 @@ from app.api.errors import ApiError
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
+from app.services.import_plan import (
+    ConfirmedImport,
+    build_import_plan,
+    preview_token,
+    summarize_import,
+)
 from app.services.matching import match_summary, pending_count, track_summary
 from app.services.migration_worker import Action
 
@@ -144,6 +150,87 @@ def cancel_migration(migration_id: int, request: Request) -> dict[str, object]:
 @router.post("/{migration_id}/retry", status_code=202)
 def retry_migration(migration_id: int, request: Request) -> dict[str, object]:
     return _command(migration_id, "retry", request)
+
+
+class ImportConfirmation(BaseModel):
+    preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+    copy_likes_to_playlist: bool = False
+
+
+def _import_migration(session: Session, migration_id: int) -> Migration:
+    migration = session.get(Migration, migration_id)
+    if migration is None:
+        raise ApiError(404, "migration_not_found")
+    return migration
+
+
+@router.get("/{migration_id}/preview")
+def preview_import(
+    migration_id: int, request: Request, copy_likes_to_playlist: bool = False
+) -> dict[str, object]:
+    if not request.app.state.migration_worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with Session(request.app.state.database_engine) as session:
+        migration = _import_migration(session, migration_id)
+        if migration.confirmed_import is not None:
+            saved = ConfirmedImport.model_validate(migration.confirmed_import)
+            return summarize_import(
+                saved.plan, saved.preview_token, status=migration.status, confirmed=True
+            )
+        if migration.status != "AWAITING_REVIEW":
+            raise ApiError(409, "migration_invalid_transition")
+        plan, connected = build_import_plan(
+            session, migration, copy_likes_to_playlist=copy_likes_to_playlist
+        )
+        return summarize_import(
+            plan,
+            preview_token(plan),
+            status=migration.status,
+            confirmed=False,
+            connected=connected,
+        )
+
+
+@router.post("/{migration_id}/import")
+def confirm_import(
+    migration_id: int, confirmation: ImportConfirmation, request: Request
+) -> dict[str, object]:
+    worker = request.app.state.migration_worker
+    if not worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with worker.write() as session:
+        migration = _import_migration(session, migration_id)
+        if migration.status == "READY" and migration.confirmed_import is not None:
+            saved = ConfirmedImport.model_validate(migration.confirmed_import)
+            if (
+                confirmation.preview_token != saved.preview_token
+                or confirmation.copy_likes_to_playlist
+                != saved.plan.copy_likes_to_playlist
+            ):
+                raise ApiError(409, "import_already_confirmed")
+            return summarize_import(
+                saved.plan, saved.preview_token, status=migration.status, confirmed=True
+            )
+        if migration.status != "AWAITING_REVIEW":
+            raise ApiError(409, "migration_invalid_transition")
+        plan, connected = build_import_plan(
+            session,
+            migration,
+            copy_likes_to_playlist=confirmation.copy_likes_to_playlist,
+        )
+        token = preview_token(plan)
+        if token != confirmation.preview_token:
+            raise ApiError(409, "import_preview_changed")
+        draft = summarize_import(
+            plan, token, status=migration.status, confirmed=False, connected=connected
+        )
+        if not draft["can_confirm"]:
+            raise ApiError(409, "import_plan_blocked")
+        migration.confirmed_import = ConfirmedImport(
+            preview_token=token, plan=plan
+        ).model_dump(mode="json")
+        migration.status = "READY"
+        return summarize_import(plan, token, status=migration.status, confirmed=True)
 
 
 REVIEW_STATUSES = (

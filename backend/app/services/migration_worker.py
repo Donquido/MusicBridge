@@ -70,7 +70,7 @@ class MigrationWorker:
             columns = inspect(self.engine).get_columns("migrations")
         except NoSuchTableError:
             return
-        if not any(column["name"] == "phase" for column in columns):
+        if not {"phase", "confirmed_import"} <= {column["name"] for column in columns}:
             return
         with self.write() as session:
             session.execute(
@@ -116,6 +116,7 @@ class MigrationWorker:
             "CREATED",
             "FAILED",
             "AWAITING_REVIEW",
+            "READY",
         ):
             migration.status = "CANCELLED"
             migration.resume_at = None

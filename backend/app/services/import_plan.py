@@ -1,0 +1,297 @@
+from collections import Counter
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, select
+from sqlalchemy.orm import Session
+
+from app.api.errors import ApiError
+from app.database.models import Connection, Match, Migration, Playlist, PlaylistItem
+from app.providers.spotify import PROVIDER
+
+Decision = Literal[
+    "READY",
+    "REVIEW_REQUIRED",
+    "SKIPPED",
+    "UNAVAILABLE",
+    "NOT_FOUND",
+    "ERROR",
+    "PENDING",
+]
+DestinationKind = Literal["liked_songs", "private_playlist"]
+
+
+class PlannedPosition(BaseModel):
+    source_position: int
+    source_track_id: int | None
+    match_id: int | None
+    match_status: str | None
+    manually_selected: bool
+    decision: Decision
+    target_track_id: str | None
+    error: str | None
+
+
+class Destination(BaseModel):
+    kind: DestinationKind
+    name: str
+    description: str | None = None
+    public: Literal[False] | None = None
+    source_positions: list[int] = Field(default_factory=list)
+
+
+class PlannedCollection(BaseModel):
+    playlist_id: int
+    source_playlist_id: str | None
+    name: str
+    positions: list[PlannedPosition] = Field(default_factory=list)
+    destinations: list[Destination] = Field(default_factory=list)
+
+
+class ImportPlan(BaseModel):
+    migration_id: int
+    target_connection_id: int
+    target_account_id: str
+    copy_likes_to_playlist: bool
+    collections: list[PlannedCollection]
+
+
+class ConfirmedImport(BaseModel):
+    preview_token: str
+    plan: ImportPlan
+
+
+def preview_token(plan: ImportPlan) -> str:
+    return sha256(plan.model_dump_json().encode()).hexdigest()
+
+
+def _decision(
+    track_id: int | None,
+    available: bool,
+    status: str | None,
+    target_track_id: str | None,
+) -> Decision:
+    if status == "REVIEW_REQUIRED":
+        return "REVIEW_REQUIRED"
+    if status == "SKIPPED":
+        return "SKIPPED"
+    if not available or track_id is None:
+        return "UNAVAILABLE"
+    if status == "MATCHED":
+        return "READY" if target_track_id else "ERROR"
+    if status == "NOT_FOUND":
+        return "NOT_FOUND"
+    if status == "UNAVAILABLE":
+        return "UNAVAILABLE"
+    if status == "ERROR":
+        return "ERROR"
+    return "PENDING"
+
+
+def _positions(
+    session: Session, migration_id: int, collections: dict[int, PlannedCollection]
+) -> None:
+    # Candidate data does not influence the confirmed import once a match is decided.
+    rows = session.execute(
+        select(
+            PlaylistItem.playlist_id,
+            PlaylistItem.position,
+            PlaylistItem.track_id,
+            PlaylistItem.available,
+            Match.id,
+            Match.status,
+            Match.manually_selected,
+            Match.target_track_id,
+            Match.error_message,
+        )
+        .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
+        .outerjoin(
+            Match,
+            and_(
+                Match.migration_id == migration_id,
+                Match.track_id == PlaylistItem.track_id,
+            ),
+        )
+        .where(Playlist.migration_id == migration_id)
+        .order_by(PlaylistItem.playlist_id, PlaylistItem.position)
+    )
+    for (
+        playlist_id,
+        position,
+        track,
+        available,
+        match,
+        status,
+        manual,
+        target,
+        error,
+    ) in rows:
+        if playlist_id not in collections:
+            continue
+        decision = _decision(track, available, status, target)
+        collections[playlist_id].positions.append(
+            PlannedPosition(
+                source_position=position,
+                source_track_id=track,
+                match_id=match,
+                match_status=status,
+                manually_selected=bool(manual),
+                decision=decision,
+                target_track_id=target,
+                error="target_track_missing"
+                if status == "MATCHED" and decision == "ERROR"
+                else error,
+            )
+        )
+
+
+def _destinations(
+    collection: PlannedCollection, playlist: Playlist, *, likes: bool, copy_likes: bool
+) -> list[Destination]:
+    ready = [
+        position for position in collection.positions if position.decision == "READY"
+    ]
+    destinations = []
+    if likes:
+        by_target: dict[str, int] = {}
+        for position in ready:
+            assert position.target_track_id is not None
+            by_target.setdefault(position.target_track_id, position.source_position)
+        destinations.append(
+            Destination(
+                kind="liked_songs",
+                name="Liked Songs",
+                source_positions=list(by_target.values()),
+            )
+        )
+    if not likes or copy_likes:
+        destinations.append(
+            Destination(
+                kind="private_playlist",
+                name=playlist.name,
+                description=playlist.description,
+                public=False,
+                source_positions=[position.source_position for position in ready],
+            )
+        )
+    return destinations
+
+
+def build_import_plan(
+    session: Session, migration: Migration, *, copy_likes_to_playlist: bool
+) -> tuple[ImportPlan, bool]:
+    account_id, connected = session.execute(
+        select(
+            Connection.external_user_id,
+            (Connection.provider == PROVIDER)
+            & (Connection.encrypted_credentials != b""),
+        ).where(Connection.id == migration.target_connection_id)
+    ).one()
+    playlists = session.scalars(
+        select(Playlist)
+        .where(Playlist.migration_id == migration.id)
+        .order_by(Playlist.id)
+    ).all()
+    likes_id = next(
+        (p.id for p in playlists if p.source_playlist_id == "liked_tracks"), None
+    )
+    if likes_id is None and migration.options.get("include_likes"):
+        likes_id = next((p.id for p in playlists if p.source_playlist_id is None), None)
+    sources = [
+        p for p in playlists if p.source_playlist_id is not None or p.id == likes_id
+    ]
+    if not sources or any(playlist.status != "FETCHED" for playlist in sources):
+        raise ApiError(409, "import_snapshot_incomplete")
+    if copy_likes_to_playlist and likes_id is None:
+        raise ApiError(400, "import_likes_not_selected")
+
+    collections = {
+        playlist.id: PlannedCollection(
+            playlist_id=playlist.id,
+            source_playlist_id=playlist.source_playlist_id,
+            name=playlist.name,
+        )
+        for playlist in sources
+    }
+    _positions(session, migration.id, collections)
+    for playlist in sources:
+        collection = collections[playlist.id]
+        collection.destinations = _destinations(
+            collection,
+            playlist,
+            likes=playlist.id == likes_id,
+            copy_likes=copy_likes_to_playlist,
+        )
+    return ImportPlan(
+        migration_id=migration.id,
+        target_connection_id=migration.target_connection_id,
+        target_account_id=account_id,
+        copy_likes_to_playlist=copy_likes_to_playlist,
+        collections=list(collections.values()),
+    ), connected
+
+
+def summarize_import(
+    plan: ImportPlan,
+    token: str,
+    *,
+    status: str,
+    confirmed: bool,
+    connected: bool = True,
+) -> dict[str, object]:
+    counts: Counter[Decision] = Counter()
+    collections = []
+    for collection in plan.collections:
+        local_counts = Counter(position.decision for position in collection.positions)
+        counts.update(local_counts)
+        collections.append(
+            {
+                "playlist_id": collection.playlist_id,
+                "source_playlist_id": collection.source_playlist_id,
+                "name": collection.name,
+                "total_positions": len(collection.positions),
+                "ready_positions": local_counts["READY"],
+                "excluded": {
+                    key: count for key, count in local_counts.items() if key != "READY"
+                },
+                "destinations": [
+                    {
+                        "kind": destination.kind,
+                        "name": destination.name,
+                        "description": destination.description,
+                        "public": destination.public,
+                        "item_count": len(destination.source_positions),
+                    }
+                    for destination in collection.destinations
+                ],
+            }
+        )
+    blockers = [
+        code
+        for blocked, code in (
+            (counts["REVIEW_REQUIRED"], "review_required"),
+            (counts["PENDING"], "matching_incomplete"),
+            (not connected, "spotify_connection_unavailable"),
+        )
+        if blocked
+    ]
+    return {
+        "migration_id": plan.migration_id,
+        "status": status,
+        "target_connection_id": plan.target_connection_id,
+        "copy_likes_to_playlist": plan.copy_likes_to_playlist,
+        "preview_token": token,
+        "confirmed": confirmed,
+        "can_confirm": not confirmed and not blockers,
+        "blockers": blockers,
+        "total_positions": counts.total(),
+        "ready_positions": counts["READY"],
+        "excluded": {key: count for key, count in counts.items() if key != "READY"},
+        "destination_items": sum(
+            len(destination.source_positions)
+            for collection in plan.collections
+            for destination in collection.destinations
+        ),
+        "collections": collections,
+    }
