@@ -1,0 +1,95 @@
+{
+  "dataset": "offline_controlled",
+  "parameters": {
+    "auto_threshold": 95,
+    "max_search_attempts": 5,
+    "precision_target": 0.98,
+    "review_threshold": 70
+  },
+  "splits": {
+    "holdout": {
+      "auto_match_coverage": 0.5083333333333333,
+      "auto_matches": 61,
+      "category_counts": {
+        "alias": 10,
+        "ambiguity": 10,
+        "collaboration": 10,
+        "compilation": 10,
+        "international": 60,
+        "live": 10,
+        "long_tail": 80,
+        "missing_in_spotify": 30,
+        "original": 10,
+        "popular": 40,
+        "remastered": 10,
+        "remix": 10,
+        "russian": 60,
+        "unavailable": 10
+      },
+      "correct_auto_matches": 60,
+      "false_positive_count": 1,
+      "false_positives": [
+        {
+          "accepted_target_ids": [],
+          "annotation": "В каталоге другой дубль с той же видимой карточкой. ISRC нет с обеих сторон.",
+          "case_id": "holdout-120",
+          "selected_id": "H00120Bxxxxxxxxxxxxxxx",
+          "title": "Ключи в коридоре"
+        }
+      ],
+      "precision": 0.9836065573770492,
+      "precision_target_met": true,
+      "search_requests": 391,
+      "status_counts": {
+        "ERROR": 0,
+        "MATCHED": 61,
+        "NOT_FOUND": 20,
+        "REVIEW_REQUIRED": 29,
+        "UNAVAILABLE": 10
+      },
+      "total": 120
+    },
+    "tuning": {
+      "auto_match_coverage": 0.5083333333333333,
+      "auto_matches": 61,
+      "category_counts": {
+        "alias": 10,
+        "ambiguity": 10,
+        "collaboration": 10,
+        "compilation": 10,
+        "international": 60,
+        "live": 10,
+        "long_tail": 80,
+        "missing_in_spotify": 30,
+        "original": 10,
+        "popular": 40,
+        "remastered": 10,
+        "remix": 10,
+        "russian": 60,
+        "unavailable": 10
+      },
+      "correct_auto_matches": 60,
+      "false_positive_count": 1,
+      "false_positives": [
+        {
+          "accepted_target_ids": [],
+          "annotation": "В каталоге другой дубль с той же видимой карточкой. ISRC нет с обеих сторон.",
+          "case_id": "tuning-120",
+          "selected_id": "T00120Bxxxxxxxxxxxxxxx",
+          "title": "Второй след"
+        }
+      ],
+      "precision": 0.9836065573770492,
+      "precision_target_met": true,
+      "search_requests": 391,
+      "status_counts": {
+        "ERROR": 0,
+        "MATCHED": 61,
+        "NOT_FOUND": 20,
+        "REVIEW_REQUIRED": 29,
+        "UNAVAILABLE": 10
+      },
+      "total": 120
+    }
+  }
+}
