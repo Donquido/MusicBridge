@@ -4,6 +4,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     CheckConstraint,
+    Computed,
     ForeignKey,
     Index,
     UniqueConstraint,
@@ -37,13 +38,33 @@ class Connection(Base):
     )
 
 
+ACTIVE_MIGRATION_STATES = (
+    "FETCHING",
+    "MATCHING",
+    "PAUSED",
+    "WAITING_RATE_LIMIT",
+    "WAITING_QUOTA",
+)
+ACTIVE_SLOT_SQL = (
+    f"CASE WHEN status IN ({', '.join(map(repr, ACTIVE_MIGRATION_STATES))}) THEN 1 END"
+)
+
+
 class Migration(Base):
     __tablename__ = "migrations"
+    __table_args__ = (Index("uq_migrations_active", "active_slot", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     source_connection_id: Mapped[int] = mapped_column(ForeignKey("connections.id"))
     target_connection_id: Mapped[int] = mapped_column(ForeignKey("connections.id"))
     status: Mapped[str]
+    phase: Mapped[str] = mapped_column(server_default=text("'MATCHING'"))
+    active_slot: Mapped[int | None] = mapped_column(
+        Computed(ACTIVE_SLOT_SQL, persisted=False)
+    )
+    resume_at: Mapped[float | None]
+    rate_limit_retried: Mapped[bool] = mapped_column(server_default=text("0"))
+    current_track_id: Mapped[int | None]
     options: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     error_message: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(
@@ -92,6 +113,10 @@ class Playlist(Base):
     name: Mapped[str]
     description: Mapped[str | None]
     status: Mapped[str]
+    source_count: Mapped[int | None]
+    source_entries: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), deferred=True
+    )
 
 
 Index(
@@ -113,6 +138,7 @@ class PlaylistItem(Base):
     playlist_id: Mapped[int] = mapped_column(ForeignKey("playlists.id"))
     track_id: Mapped[int | None] = mapped_column(ForeignKey("tracks.id"))
     source_album_id: Mapped[str | None]
+    source_track_available: Mapped[bool | None]
     available: Mapped[bool] = mapped_column(server_default=true())
     position: Mapped[int]
     added_at: Mapped[datetime | None]

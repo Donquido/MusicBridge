@@ -1,18 +1,17 @@
+from datetime import UTC, datetime
 from typing import Annotated, Self
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.api.connections import active_connection
 from app.api.errors import ApiError
-from app.api.spotify_auth import spotify_read_session
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
-from app.database.queries import read_credentials
 from app.providers import spotify, yandex
-from app.services.matching import match_summary, pending_count, run_matching
-from app.services.source_snapshot import store_collections
+from app.services.matching import match_summary, pending_count
+from app.services.migration_worker import Action
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
 
@@ -36,32 +35,6 @@ class SourceSelection(BaseModel):
         return self
 
 
-def _select_collections(
-    token: str, user_id: str, choice: SourceSelection
-) -> list[yandex.Collection]:
-    selected = []
-    if choice.include_likes:
-        selected.append(
-            yandex.Collection("liked_tracks", "liked_tracks", "Мне нравится")
-        )
-    if not (choice.all_playlists or choice.playlist_ids):
-        return selected
-
-    playlists = {
-        collection.id: collection
-        for collection in yandex.get_collections(token, user_id)
-        if collection.kind == "playlist"
-    }
-    if choice.all_playlists:
-        selected.extend(playlists.values())
-    else:
-        for playlist_id in choice.playlist_ids:
-            if playlist_id not in playlists:
-                raise ApiError(404, "yandex_playlist_not_found")
-            selected.append(playlists[playlist_id])
-    return selected
-
-
 def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
     position_count = func.count(PlaylistItem.id)
     collections = session.execute(
@@ -71,10 +44,27 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
         .group_by(Playlist.id)
         .order_by(Playlist.id)
     )
+    counts = dict(
+        session.execute(
+            select(Match.status, func.count())
+            .where(Match.migration_id == migration.id)
+            .group_by(Match.status)
+        ).all()
+    )
     return {
         "id": migration.id,
         "status": migration.status,
         "options": migration.options,
+        "phase": migration.phase,
+        "error": migration.error_message,
+        "resume_at": datetime.fromtimestamp(migration.resume_at, UTC)
+        if migration.resume_at is not None
+        else None,
+        "current_track_id": migration.current_track_id,
+        "counts": counts,
+        "remaining": pending_count(session, migration.id)
+        if migration.phase == "MATCHING"
+        else None,
         "collections": [
             {
                 "id": playlist.id,
@@ -82,6 +72,10 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
                 "name": playlist.name,
                 "description": playlist.description,
                 "track_count": count,
+                "source_count": playlist.source_count
+                if playlist.source_count is not None
+                else (count if playlist.status == "FETCHED" else None),
+                "status": playlist.status,
             }
             for playlist, count in collections
         ],
@@ -90,42 +84,26 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
 
 @router.post("", status_code=201)
 def create_migration(choice: SourceSelection, request: Request) -> dict[str, object]:
-    engine = request.app.state.database_engine
-    with Session(engine) as session:
+    worker = request.app.state.migration_worker
+    if not worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with worker.write() as session:
         source = active_connection(session, choice.source_connection_id)
         target = active_connection(session, choice.target_connection_id)
         if source.provider != yandex.PROVIDER or target.provider != spotify.PROVIDER:
             raise ApiError(400, "migration_provider_pair_required")
-        token, user_id = read_credentials(source).decode(), source.external_user_id
-
-    selected = _select_collections(token, user_id, choice)
-    if not selected:
-        raise ApiError(404, "yandex_collections_not_found")
-
-    try:
-        with Session(engine) as session, session.begin():
-            active_connection(session, choice.source_connection_id)
-            active_connection(session, choice.target_connection_id)
-            migration = Migration(
-                source_connection_id=choice.source_connection_id,
-                target_connection_id=choice.target_connection_id,
-                status="CREATED",
-                options={
-                    "include_likes": choice.include_likes,
-                    "all_playlists": choice.all_playlists,
-                    "playlist_ids": [
-                        collection.id
-                        for collection in selected
-                        if collection.kind == "playlist"
-                    ],
-                },
-            )
-            session.add(migration)
-            session.flush()
-            store_collections(session, migration, token, user_id, selected)
-            return _snapshot(session, migration)
-    except yandex.IncompleteCollectionError:
-        raise ApiError(502, "yandex_incomplete_collection") from None
+        migration = Migration(
+            source_connection_id=choice.source_connection_id,
+            target_connection_id=choice.target_connection_id,
+            status="CREATED",
+            phase="FETCHING",
+            options=choice.model_dump(
+                exclude={"source_connection_id", "target_connection_id"}
+            ),
+        )
+        session.add(migration)
+        session.flush()
+        return _snapshot(session, migration)
 
 
 @router.get("/{migration_id}")
@@ -137,47 +115,34 @@ def get_migration(migration_id: int, request: Request) -> dict[str, object]:
         return _snapshot(session, migration)
 
 
-@router.post("/{migration_id}/start")
-def start_matching(
-    migration_id: int, request: Request, response: Response
-) -> dict[str, object]:
-    """Search the stored snapshot and reuse transactionally saved results."""
-    engine = request.app.state.database_engine
-    with Session(engine) as session:
-        migration = session.get(Migration, migration_id)
-        if migration is None:
-            raise ApiError(404, "migration_not_found")
-        target_id = migration.target_connection_id
-        remaining = pending_count(session, migration_id)
+def _command(migration_id: int, action: Action, request: Request) -> dict[str, object]:
+    request.app.state.migration_worker.command(migration_id, action)
+    return get_migration(migration_id, request)
 
-    error = None
-    if remaining:
-        settings = request.app.state.settings
-        with spotify_read_session(target_id, request) as reader:
-            error = run_matching(
-                engine,
-                reader,
-                migration_id,
-                max_attempts=settings.match_max_search_attempts,
-                thresholds=settings.match_thresholds,
-            )
-    if error is not None and error.retry_after is not None:
-        response.headers["Retry-After"] = str(error.retry_after)
 
-    with Session(engine) as session:
-        counts = dict(
-            session.execute(
-                select(Match.status, func.count())
-                .where(Match.migration_id == migration_id)
-                .group_by(Match.status)
-            ).all()
-        )
-        return {
-            "migration_id": migration_id,
-            "counts": counts,
-            "remaining": pending_count(session, migration_id),
-            "stopped": error.code if error is not None else None,
-        }
+@router.post("/{migration_id}/start", status_code=202)
+def start_migration(migration_id: int, request: Request) -> dict[str, object]:
+    return _command(migration_id, "start", request)
+
+
+@router.post("/{migration_id}/pause")
+def pause_migration(migration_id: int, request: Request) -> dict[str, object]:
+    return _command(migration_id, "pause", request)
+
+
+@router.post("/{migration_id}/resume", status_code=202)
+def resume_migration(migration_id: int, request: Request) -> dict[str, object]:
+    return _command(migration_id, "resume", request)
+
+
+@router.post("/{migration_id}/cancel")
+def cancel_migration(migration_id: int, request: Request) -> dict[str, object]:
+    return _command(migration_id, "cancel", request)
+
+
+@router.post("/{migration_id}/retry", status_code=202)
+def retry_migration(migration_id: int, request: Request) -> dict[str, object]:
+    return _command(migration_id, "retry", request)
 
 
 @router.get("/{migration_id}/tracks")

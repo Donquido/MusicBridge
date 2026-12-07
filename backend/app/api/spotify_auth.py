@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
@@ -9,7 +9,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
 from pydantic import ValidationError
-from sqlalchemy import update
+from sqlalchemy import Engine, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -143,9 +143,9 @@ def _load_tokens(connection: Connection) -> Tokens:
 
 class SpotifyReadSession:
     def __init__(
-        self, request: Request, client: SpotifyClient, connection: Connection
+        self, engine: Engine, client: SpotifyClient, connection: Connection
     ) -> None:
-        self.request = request
+        self.engine = engine
         self.client = client
         self.connection_id = connection.id
         self.account_id = connection.external_user_id
@@ -162,7 +162,7 @@ class SpotifyReadSession:
         new_ciphertext = encrypt_credentials(tokens.model_dump_json().encode())
         # A disconnect or a new login during the request takes precedence.
         with (
-            Session(self.request.app.state.database_engine) as session,
+            Session(self.engine) as session,
             session.begin(),
         ):
             saved_id = session.scalar(
@@ -218,17 +218,33 @@ class SpotifyReadSession:
 
 
 @contextmanager
-def spotify_read_session(
-    connection_id: int, request: Request
+def open_spotify_read_session(
+    engine: Engine,
+    authorization: SpotifyAuthorization,
+    client: SpotifyClient | None,
+    connection_id: int,
 ) -> Iterator[SpotifyReadSession]:
-    client = _spotify(request)
-    with request.app.state.spotify_authorization.refresh_lock:
-        with Session(request.app.state.database_engine) as session:
+    if client is None:
+        raise ApiError(503, "spotify_not_configured")
+    with authorization.refresh_lock:
+        with Session(engine) as session:
             connection = active_connection(session, connection_id)
             if connection.provider != PROVIDER:
                 raise ApiError(404, "profile_not_available")
-            reader = SpotifyReadSession(request, client, connection)
+            reader = SpotifyReadSession(engine, client, connection)
         yield reader
+
+
+def spotify_read_session(
+    connection_id: int, request: Request
+) -> AbstractContextManager[SpotifyReadSession]:
+    state = request.app.state
+    return open_spotify_read_session(
+        state.database_engine,
+        state.spotify_authorization,
+        state.spotify_client,
+        connection_id,
+    )
 
 
 @router.get("/api/connections/{connection_id}/profile")

@@ -1,0 +1,316 @@
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import time
+from typing import Literal
+
+import httpx
+from sqlalchemy import Engine, delete, inspect, select, update
+from sqlalchemy.exc import IntegrityError, NoSuchTableError
+from sqlalchemy.orm import Session
+
+from app.api.connections import active_connection
+from app.api.errors import ApiError
+from app.config import Settings
+from app.database.credentials import CredentialError
+from app.database.models import ACTIVE_MIGRATION_STATES, Match, Migration
+from app.database.queries import read_credentials
+from app.logging_config import logger
+from app.matching.search import SearchReader
+from app.providers import spotify, yandex
+from app.services.matching import WAIT_STATES, run_matching
+from app.services.source_snapshot import run_source
+
+Action = Literal["start", "pause", "resume", "cancel", "retry"]
+RUNNING = ("FETCHING", "MATCHING")
+
+
+class WorkInterrupted(Exception):
+    pass
+
+
+class InterruptibleReader:
+    def __init__(self, reader: SearchReader, can_run: Callable[[], bool]) -> None:
+        self.reader = reader
+        self.can_run = can_run
+
+    def get(
+        self,
+        path: str,
+        params: dict[str, str],
+        *,
+        budget: spotify.RequestBudget | None = None,
+    ) -> httpx.Response:
+        if not self.can_run():
+            raise WorkInterrupted
+        return self.reader.get(path, params, budget=budget)
+
+
+class MigrationWorker:
+    def __init__(
+        self,
+        engine: Engine,
+        settings: Settings,
+        open_reader: Callable[[int], AbstractContextManager[SearchReader]],
+    ) -> None:
+        self.engine = engine
+        self.settings = settings
+        self.open_reader = open_reader
+        self._wake = Event()
+        self._stop = Event()
+        self._write_lock = Lock()
+        self._thread = Thread(target=self._run, name="musicbridge-migration")
+        self.available = False
+
+    def start(self) -> None:
+        if not Path(self.engine.url.database).is_file():
+            return
+        try:
+            columns = inspect(self.engine).get_columns("migrations")
+        except NoSuchTableError:
+            return
+        if not any(column["name"] == "phase" for column in columns):
+            return
+        with self.write() as session:
+            session.execute(
+                update(Migration)
+                .where(Migration.status.in_(RUNNING))
+                .values(status="PAUSED")
+            )
+        self.available = True
+        self._thread.start()
+
+    def close(self) -> None:
+        if self.available:
+            self._stop.set()
+            self._wake.set()
+            self._thread.join()
+
+    @contextmanager
+    def write(self) -> Iterator[Session]:
+        with self._write_lock, Session(self.engine) as session, session.begin():
+            yield session
+
+    def command(self, migration_id: int, action: Action) -> None:
+        if not self.available:
+            raise ApiError(503, "migration_schema_unavailable")
+        try:
+            with self.write() as session:
+                migration = session.get(Migration, migration_id)
+                if migration is None:
+                    raise ApiError(404, "migration_not_found")
+                self._transition(session, migration, action)
+        except IntegrityError:
+            raise ApiError(409, "migration_already_active") from None
+        self._wake.set()
+
+    @staticmethod
+    def _transition(session: Session, migration: Migration, action: Action) -> None:
+        state = migration.status
+        if action == "pause" and state in ACTIVE_MIGRATION_STATES and state != "PAUSED":
+            migration.status = "PAUSED"
+            return
+        if action == "cancel" and state in (
+            *ACTIVE_MIGRATION_STATES,
+            "CREATED",
+            "FAILED",
+            "AWAITING_REVIEW",
+        ):
+            migration.status = "CANCELLED"
+            migration.resume_at = None
+            migration.current_track_id = None
+            return
+        if action == "start" and state in (*RUNNING, "AWAITING_REVIEW"):
+            return
+        starts = (
+            (action == "start" and state == "CREATED")
+            or (
+                action == "resume"
+                and state in ("PAUSED", "WAITING_RATE_LIMIT", "WAITING_QUOTA")
+            )
+            or (action == "retry" and state in ("FAILED", "AWAITING_REVIEW"))
+        )
+        if not starts:
+            raise ApiError(409, "migration_invalid_transition")
+        delay = migration.resume_at - time() if migration.resume_at is not None else 0
+        if delay > 0:
+            raise ApiError(
+                409,
+                "migration_waiting",
+                headers={
+                    "Retry-After": str(
+                        max(1, int(migration.resume_at - time() + 0.999))
+                    ),
+                },
+            )
+        if action == "retry" and migration.phase == "MATCHING":
+            removed = session.execute(
+                delete(Match).where(
+                    Match.migration_id == migration.id,
+                    Match.status == "ERROR",
+                    Match.manually_selected.is_(False),
+                )
+            )
+            if state == "AWAITING_REVIEW" and not removed.rowcount:
+                return
+        migration.status = migration.phase
+        migration.error_message = None
+        migration.resume_at = None
+        migration.rate_limit_retried = False
+
+    def _can_run(self, migration_id: int, phase: str) -> bool:
+        if self._stop.is_set():
+            return False
+        with Session(self.engine) as session:
+            return (
+                session.scalar(
+                    select(Migration.status).where(Migration.id == migration_id)
+                )
+                == phase
+            )
+
+    def _begin_track(self, migration_id: int, track_id: int) -> bool:
+        if self._stop.is_set():
+            return False
+        with self.write() as session:
+            migration = session.get_one(Migration, migration_id)
+            if migration.status != "MATCHING":
+                return False
+            migration.current_track_id = track_id
+            return True
+
+    def _next(self) -> tuple[Migration | None, float | None]:
+        with self.write() as session:
+            migration = session.scalar(
+                select(Migration).where(Migration.status.in_(ACTIVE_MIGRATION_STATES))
+            )
+            if migration is None:
+                return None, None
+            if (
+                migration.status == "WAITING_RATE_LIMIT"
+                and migration.resume_at is not None
+                and not migration.rate_limit_retried
+            ):
+                delay = migration.resume_at - time()
+                if delay > 0:
+                    return None, delay
+                migration.rate_limit_retried = True
+                migration.status = migration.phase
+                migration.error_message = None
+                migration.resume_at = None
+            if migration.status not in RUNNING:
+                return None, None
+            session.flush()
+            session.expunge(migration)
+            return migration, None
+
+    def _run(self) -> None:
+        while True:
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            migration, delay = self._next()
+            if migration is None:
+                self._wake.wait(delay)
+                continue
+            self._execute(migration)
+
+    def _execute(self, migration: Migration) -> None:
+        migration_id = migration.id
+
+        def can_run() -> bool:
+            return self._can_run(migration_id, migration.phase)
+
+        if not can_run():
+            return
+        try:
+            if migration.phase == "FETCHING":
+                with Session(self.engine) as session:
+                    source = active_connection(session, migration.source_connection_id)
+                    token = read_credentials(source).decode()
+                    user_id = source.external_user_id
+                if run_source(
+                    self.engine,
+                    migration_id,
+                    token,
+                    user_id,
+                    migration.options,
+                    can_run=can_run,
+                    write=self.write,
+                ):
+                    self._advance(migration_id, "FETCHING", "MATCHING")
+            else:
+                with self.open_reader(migration.target_connection_id) as reader:
+                    finished = run_matching(
+                        self.engine,
+                        InterruptibleReader(reader, can_run),
+                        migration_id,
+                        max_attempts=self.settings.match_max_search_attempts,
+                        thresholds=self.settings.match_thresholds,
+                        begin_track=lambda track_id: self._begin_track(
+                            migration_id, track_id
+                        ),
+                        write=self.write,
+                        record_stop=lambda session, error: self._record_failure(
+                            session, migration_id, error.code, error.retry_after
+                        ),
+                    )
+                if finished and can_run():
+                    self._advance(migration_id, "MATCHING", "AWAITING_REVIEW")
+        except WorkInterrupted:
+            return
+        except spotify.SpotifyError as exc:
+            self._fail(migration_id, exc.code, exc.retry_after)
+        except yandex.IncompleteCollectionError:
+            self._fail(migration_id, "yandex_incomplete_collection")
+        except yandex.InvalidTokenError:
+            self._fail(migration_id, "yandex_invalid_token")
+        except yandex.ProviderTimeoutError:
+            self._fail(migration_id, "yandex_timeout")
+        except yandex.ProviderError:
+            self._fail(migration_id, "yandex_unavailable")
+        except CredentialError:
+            self._fail(migration_id, "credentials_unavailable")
+        except ApiError as exc:
+            self._fail(migration_id, exc.code)
+        except Exception:  # noqa: BLE001 - keep the worker alive without logging secrets
+            self._fail(migration_id, "migration_internal_error")
+
+    def _advance(self, migration_id: int, old: str, new: str) -> None:
+        with self.write() as session:
+            migration = session.get_one(Migration, migration_id)
+            if migration.status == old and not self._stop.is_set():
+                migration.status = new
+                if new in RUNNING:
+                    migration.phase = new
+                migration.current_track_id = None
+                migration.error_message = None
+
+    def _fail(
+        self, migration_id: int, code: str, retry_after: int | None = None
+    ) -> None:
+        with self.write() as session:
+            self._record_failure(session, migration_id, code, retry_after)
+
+    @staticmethod
+    def _record_failure(
+        session: Session, migration_id: int, code: str, retry_after: int | None
+    ) -> None:
+        wait_status = WAIT_STATES.get(code)
+        migration = session.get_one(Migration, migration_id)
+        if migration.status not in (*RUNNING, "PAUSED"):
+            return
+        migration.error_message = code
+        if migration.status != "PAUSED":
+            migration.status = wait_status or "FAILED"
+        if wait_status is not None:
+            if retry_after is None and wait_status == "WAITING_RATE_LIMIT":
+                retry_after = 1
+            migration.resume_at = (
+                time() + retry_after if retry_after is not None else None
+            )
+        logger.warning(
+            "migration_interrupted",
+            extra={"migration_id": migration_id, "reason": code},
+        )

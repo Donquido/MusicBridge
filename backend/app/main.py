@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 
 import httpx
 from fastapi import FastAPI, Request
@@ -13,13 +14,14 @@ from app.api.connections import router as connections_router
 from app.api.errors import ApiError
 from app.api.migrations import router as migrations_router
 from app.api.read_probe import router as read_probe_router
-from app.api.spotify_auth import SpotifyAuthorization
+from app.api.spotify_auth import SpotifyAuthorization, open_spotify_read_session
 from app.api.spotify_auth import router as spotify_router
 from app.config import Settings
 from app.database.credentials import CredentialError
 from app.database.engine import create_database_engine
 from app.logging_config import application_logging, logger
 from app.providers import spotify, yandex
+from app.services.migration_worker import MigrationWorker
 
 
 def error_response(
@@ -60,10 +62,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if config.spotify_client_id
                 else None
             )
-            logger.info("application_started")
+            worker = MigrationWorker(
+                engine,
+                config,
+                partial(
+                    open_spotify_read_session,
+                    engine,
+                    app.state.spotify_authorization,
+                    app.state.spotify_client,
+                ),
+            )
+            app.state.migration_worker = worker
             try:
+                worker.start()
+                logger.info("application_started")
                 yield
             finally:
+                worker.close()
                 engine.dispose()
                 logger.info("application_stopped")
 

@@ -1,6 +1,8 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from time import time
+from threading import Barrier, Event
+from time import monotonic, sleep, time
 from unittest.mock import Mock, call
 
 import httpx
@@ -16,7 +18,7 @@ from app.database.engine import create_database_engine
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.database.queries import create_connection
 from app.main import create_app
-from app.providers import spotify
+from app.providers import spotify, yandex
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 ISRC = "USAAA0600001"
@@ -161,17 +163,15 @@ def results(
 
 
 def test_isrc_stops_early_and_the_same_match_is_reused_after_restart(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(api, source_track())
     upstream.side_effect = [page(wire(), next_page="https://unused.invalid/")]
     url = f"/api/migrations/{migration_id}/start"
-    assert api.post(url).json() == {
-        "migration_id": migration_id,
-        "counts": {"MATCHED": 1},
-        "remaining": 0,
-        "stopped": None,
-    }
+    assert api.post(url).status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"MATCHED": 1}
+    assert state["remaining"] == 0
     request = upstream.call_args.args[0]
     assert request.method == "GET"
     assert request.url.path == "/v1/search"
@@ -197,7 +197,7 @@ def test_isrc_stops_early_and_the_same_match_is_reused_after_restart(
 
 
 def test_explores_original_normalized_and_expanded_queries_in_order(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(
         api, source_track(title="Café (Live)", artists=["Beyoncé"])
@@ -208,8 +208,9 @@ def test_explores_original_normalized_and_expanded_queries_in_order(
         page(),
         page(wire(name="Café (Live)", artists=[{"name": "Beyoncé"}])),
     ]
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["counts"] == {"MATCHED": 1}
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"MATCHED": 1}
     assert [entry.args[0].url.params["q"] for entry in upstream.call_args_list] == [
         f"isrc:{ISRC}",
         'track:"Café (Live)" artist:"Beyoncé"',
@@ -221,7 +222,7 @@ def test_explores_original_normalized_and_expanded_queries_in_order(
 
 @pytest.mark.parametrize("budget", [4], indirect=True)
 def test_pages_count_against_budget_and_candidates_are_unique_and_capped(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(
         api, source_track(title="numb", artists=["linkin park"], album=None, isrc=None)
@@ -235,8 +236,9 @@ def test_pages_count_against_budget_and_candidates_are_unique_and_capped(
         page(),
         page(*duplicates, next_page="https://unused.invalid/"),
     ]
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["counts"] == {"REVIEW_REQUIRED": 1}
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"REVIEW_REQUIRED": 1}
     requests = [entry.args[0] for entry in upstream.call_args_list]
     assert [
         (request.url.params["q"], request.url.params["offset"]) for request in requests
@@ -258,35 +260,37 @@ def test_pages_count_against_budget_and_candidates_are_unique_and_capped(
 
 
 @pytest.mark.parametrize("budget", [2], indirect=True)
-def test_http_retries_use_the_same_budget_and_failed_track_does_not_repeat(
-    api: TestClient, upstream: Mock, monkeypatch: pytest.MonkeyPatch
+def test_http_retries_use_the_same_budget_and_explicit_retry_repeats_error(
+    api: TestClient, upstream: Mock, monkeypatch: pytest.MonkeyPatch, wait_for_migration
 ) -> None:
     sleep = Mock()
     monkeypatch.setattr(spotify, "sleep", sleep)
     migration_id, playlists = snapshot(api, source_track(), source_track("22"))
     upstream.side_effect = [httpx.Response(503), httpx.Response(503)]
     url = f"/api/migrations/{migration_id}/start"
-    reply = api.post(url)
-    assert reply.json() == {
-        "migration_id": migration_id,
-        "counts": {"ERROR": 1},
-        "remaining": 1,
-        "stopped": "spotify_unavailable",
-    }
+    assert api.post(url).status_code == 202
+    state = wait_for_migration(api, migration_id, "FAILED")
+    assert state["counts"] == {"ERROR": 1}
+    assert state["remaining"] == 1
+    assert state["error"] == "spotify_unavailable"
     sleep.assert_has_calls([call(1)])
     assert sleep.call_count == 1 and upstream.call_count == 2
     first, second = results(api, migration_id, playlists[0])
     assert first["match"]["search_attempts"] == 2
     assert first["match"]["error"] == "spotify_unavailable"
     assert second["match"] is None
-    upstream.side_effect = [page(wire())]
-    assert api.post(url).json()["counts"] == {"MATCHED": 1, "ERROR": 1}
-    assert upstream.call_count == 3
+    upstream.side_effect = [page(wire()), page(wire())]
+    assert api.post(url).status_code == 409
+    assert api.post(f"/api/migrations/{migration_id}/retry").status_code == 202
+    assert wait_for_migration(api, migration_id, "AWAITING_REVIEW")["counts"] == {
+        "MATCHED": 2
+    }
+    assert upstream.call_count == 4
 
 
 @pytest.mark.parametrize("budget", [2], indirect=True)
 def test_refresh_replay_counts_as_second_search_but_oauth_does_not(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(api, source_track())
     upstream.side_effect = [
@@ -302,8 +306,9 @@ def test_refresh_replay_counts_as_second_search_but_oauth_does_not(
         httpx.Response(200, json={"account_id": "account"}),
         page(wire()),
     ]
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["counts"] == {"MATCHED": 1}
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"MATCHED": 1}
     requests = [entry.args[0] for entry in upstream.call_args_list]
     assert [request.url.path for request in requests] == [
         "/v1/search",
@@ -316,7 +321,7 @@ def test_refresh_replay_counts_as_second_search_but_oauth_does_not(
 
 
 def test_quota_preserves_partial_candidate_evidence_and_leaves_pending_tracks(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(api, source_track(), source_track("22"))
     upstream.side_effect = [
@@ -327,10 +332,14 @@ def test_quota_preserves_partial_candidate_evidence_and_leaves_pending_tracks(
             json={"error": {"reason": "QUOTA_EXCEEDED"}},
         ),
     ]
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["stopped"] == "spotify_quota_exceeded"
-    assert reply.json()["remaining"] == 1
-    assert reply.headers["retry-after"] == "120"
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "WAITING_QUOTA")
+    assert state["error"] == "spotify_quota_exceeded"
+    assert state["remaining"] == 2
+    assert state["resume_at"] is not None
+    blocked = api.post(f"/api/migrations/{migration_id}/resume")
+    assert blocked.status_code == 409
+    assert 115 <= int(blocked.headers["retry-after"]) <= 120
     failed, pending = results(api, migration_id, playlists[0])
     assert failed["match"]["status"] == "ERROR"
     assert failed["match"]["candidates"][0]["id"] == "target"
@@ -339,20 +348,21 @@ def test_quota_preserves_partial_candidate_evidence_and_leaves_pending_tracks(
 
 
 def test_empty_metadata_stores_not_found_without_search(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(
         api, source_track(title="", artists=[], isrc=None)
     )
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["counts"] == {"NOT_FOUND": 1}
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"NOT_FOUND": 1}
     match = results(api, migration_id, playlists[0])[0]["match"]
     assert match["search_attempts"] == 0 and not match["candidates"]
     upstream.assert_not_called()
 
 
 def test_existing_result_is_retained_and_no_search_runs(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
     migration_id, playlists = snapshot(api, source_track())
     with Session(api.app.state.database_engine) as session, session.begin():
@@ -366,11 +376,202 @@ def test_existing_result_is_retained_and_no_search_runs(
                 manually_selected=True,
             )
         )
-    reply = api.post(f"/api/migrations/{migration_id}/start")
-    assert reply.json()["counts"] == {"MATCHED": 1}
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"MATCHED": 1}
     match = results(api, migration_id, playlists[0])[0]["match"]
     assert match["target_track_id"] == "saved" and match["manually_selected"] is True
     upstream.assert_not_called()
+
+
+def test_concurrent_starts_reserve_one_job_and_work_continues_after_response(
+    api: TestClient, upstream: Mock, wait_for_migration
+) -> None:
+    jobs = [snapshot(api, source_track(str(i)))[0] for i in (11, 12)]
+    reading, release = Event(), Event()
+    starting = Barrier(2)
+
+    def serve(_request):
+        reading.set()
+        assert release.wait(5)
+        return page(wire())
+
+    def start(migration_id):
+        starting.wait(timeout=5)
+        return api.post(f"/api/migrations/{migration_id}/start").status_code
+
+    upstream.side_effect = serve
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(start, jobs))
+        assert sorted(codes) == [202, 409]
+        winner = jobs[codes.index(202)]
+        assert reading.wait(3)
+        assert upstream.call_count == 1
+        assert api.post(f"/api/migrations/{winner}/start").status_code == 202
+    finally:
+        release.set()
+
+    assert wait_for_migration(api, winner, "AWAITING_REVIEW")["counts"] == {
+        "MATCHED": 1
+    }
+    upstream.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["pause", "cancel"])
+def test_control_stops_before_next_spotify_search(
+    api: TestClient, upstream: Mock, wait_for_migration, action: str
+) -> None:
+    migration_id, playlists = snapshot(api, source_track())
+    reading, release = Event(), Event()
+
+    def serve(_request):
+        reading.set()
+        assert release.wait(5)
+        return page()
+
+    url = f"/api/migrations/{migration_id}"
+    upstream.side_effect = serve
+    try:
+        assert api.post(f"{url}/start").status_code == 202
+        assert reading.wait(3)
+        reply = api.post(f"{url}/{action}")
+        assert reply.status_code == 200
+        assert (
+            reply.json()["status"] == {"pause": "PAUSED", "cancel": "CANCELLED"}[action]
+        )
+    finally:
+        release.set()
+    api.app.state.migration_worker.close()
+    upstream.assert_called_once()
+    assert results(api, migration_id, playlists[0])[0]["match"] is None
+    with TestClient(create_app()) as restarted:
+        if action == "pause":
+            upstream.side_effect = [page(wire())]
+            assert restarted.post(f"{url}/resume").status_code == 202
+            assert wait_for_migration(restarted, migration_id, "AWAITING_REVIEW")[
+                "counts"
+            ] == {"MATCHED": 1}
+        else:
+            assert restarted.post(f"{url}/resume").status_code == 409
+            upstream.assert_called_once()
+
+
+def test_restart_resumes_without_repeating_saved_matches(
+    api: TestClient, upstream: Mock, wait_for_migration
+) -> None:
+    migration_id, playlists = snapshot(
+        api, source_track(), source_track("22"), source_track("33")
+    )
+    second_reading, release = Event(), Event()
+
+    def serve(_request):
+        if upstream.call_count == 1:
+            return page(wire("first"))
+        second_reading.set()
+        assert release.wait(5)
+        return page(wire("second"))
+
+    upstream.side_effect = serve
+    url = f"/api/migrations/{migration_id}"
+    worker = api.app.state.migration_worker
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert api.post(f"{url}/start").status_code == 202
+            assert second_reading.wait(3)
+            assert api.get(url).json()["counts"] == {"MATCHED": 1}
+            stopping = pool.submit(worker.close)
+            assert worker._stop.wait(1)
+        finally:
+            release.set()
+        stopping.result(timeout=3)
+    assert upstream.call_count == 2
+
+    upstream.side_effect = [page(wire("third"))]
+    with TestClient(create_app()) as restarted:
+        paused = restarted.get(url).json()
+        assert (paused["status"], paused["phase"], paused["remaining"]) == (
+            "PAUSED",
+            "MATCHING",
+            1,
+        )
+        assert restarted.post(f"{url}/resume").status_code == 202
+        assert wait_for_migration(restarted, migration_id, "AWAITING_REVIEW")[
+            "counts"
+        ] == {"MATCHED": 3}
+        matches = results(restarted, migration_id, playlists[0])
+        assert [row["match"]["target_track_id"] for row in matches] == [
+            "first",
+            "second",
+            "third",
+        ]
+    assert upstream.call_count == 3
+
+
+def test_quota_without_deadline_survives_restart_until_manual_resume(
+    api: TestClient, upstream: Mock, wait_for_migration
+) -> None:
+    migration_id, playlists = snapshot(api, source_track())
+    upstream.side_effect = [
+        httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}})
+    ]
+    url = f"/api/migrations/{migration_id}"
+    assert api.post(f"{url}/start").status_code == 202
+    assert wait_for_migration(api, migration_id, "WAITING_QUOTA")["resume_at"] is None
+    api.app.state.migration_worker.close()
+
+    with TestClient(create_app()) as restarted:
+        assert restarted.get(url).json()["status"] == "WAITING_QUOTA"
+        assert restarted.post(f"{url}/start").status_code == 409
+        upstream.assert_called_once()
+        upstream.side_effect = [page(wire())]
+        assert restarted.post(f"{url}/resume").status_code == 202
+        assert wait_for_migration(restarted, migration_id, "AWAITING_REVIEW")[
+            "counts"
+        ] == {"MATCHED": 1}
+        assert (
+            results(restarted, migration_id, playlists[0])[0]["match"][
+                "target_track_id"
+            ]
+            == "target"
+        )
+    assert upstream.call_count == 2
+
+
+@pytest.mark.parametrize("budget", [1], indirect=True)
+def test_rate_limit_has_one_automatic_continuation(
+    api: TestClient, upstream: Mock, wait_for_migration
+) -> None:
+    migration_id, _ = snapshot(api, source_track())
+    rate_limited = httpx.Response(429, headers={"Retry-After": "0"})
+    upstream.side_effect = [rate_limited, rate_limited, page(wire())]
+    url = f"/api/migrations/{migration_id}"
+    assert api.post(f"{url}/start").status_code == 202
+    assert (
+        wait_for_migration(api, migration_id, "WAITING_RATE_LIMIT")["error"]
+        == "spotify_rate_limited"
+    )
+    # Check that the bounded automatic continuation was consumed before resuming.
+    engine = api.app.state.database_engine
+    with Session(engine) as session:
+        migration = session.get_one(Migration, migration_id)
+        if not migration.rate_limit_retried or migration.status != "WAITING_RATE_LIMIT":
+            # The first wait can be visible briefly before the automatic retry.
+            deadline = monotonic() + 3
+            while not (
+                migration.rate_limit_retried
+                and migration.status == "WAITING_RATE_LIMIT"
+            ):
+                assert monotonic() < deadline
+                sleep(0.01)
+                session.rollback()
+                session.refresh(migration)
+    assert upstream.call_count == 2
+    assert api.post(f"{url}/resume").status_code == 202
+    assert wait_for_migration(api, migration_id, "AWAITING_REVIEW")["counts"] == {
+        "MATCHED": 1
+    }
+    assert upstream.call_count == 3
 
 
 def test_migration_adds_matches_without_import_tables(
@@ -389,3 +590,80 @@ def test_migration_adds_matches_without_import_tables(
         assert set(inspect(engine).get_table_names()) == old_tables
     finally:
         engine.dispose()
+
+
+def test_0004_preserves_snapshots_from_0003(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'old.db'}")
+    config = Config(str(ALEMBIC_INI))
+    command.upgrade(config, "0003")
+    engine = create_database_engine()
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO connections (provider, external_user_id, encrypted_credentials) "
+                "VALUES ('yandex', 'y', X'01'), ('spotify', 's', X'02')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO migrations (source_connection_id, target_connection_id, status, options) "
+                "VALUES (1, 2, 'CREATED', '{}')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO playlists (migration_id, source_playlist_id, name, status) "
+                "VALUES (1, '5', 'Existing', 'FETCHED')"
+            )
+        command.upgrade(config, "head")
+        command.check(config)
+        with Session(engine) as session:
+            migration = session.get_one(Migration, 1)
+            assert (migration.status, migration.phase) == ("CREATED", "MATCHING")
+            playlist = session.get_one(Playlist, 1)
+            assert (playlist.name, playlist.status) == ("Existing", "FETCHED")
+    finally:
+        engine.dispose()
+
+
+def test_worker_reads_source_and_matches_unique_tracks(
+    api: TestClient, upstream: Mock, wait_for_migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collection = yandex.Collection("liked_tracks", "liked_tracks", "Likes")
+    entry = yandex.SourceEntry("11", None, None, None, None)
+    fetch = Mock(return_value=yandex.SourceCollection(collection, [entry, entry]))
+    metadata = yandex.Track.de_json(
+        {
+            "id": 11,
+            "title": "Numb",
+            "artists": [{"id": 1, "name": "Linkin Park"}],
+            "duration_ms": 185_000,
+            "isrc": ISRC,
+        },
+        None,
+    )
+    monkeypatch.setattr(yandex, "read_source_collection", fetch)
+    monkeypatch.setattr(
+        yandex, "read_source_tracks", Mock(return_value={"11": metadata})
+    )
+    upstream.side_effect = [page(wire())]
+
+    created = api.post(
+        "/api/migrations",
+        json={
+            "source_connection_id": 1,
+            "target_connection_id": 2,
+            "include_likes": True,
+        },
+    ).json()
+    migration_id = created["id"]
+    assert created["status"] == "CREATED"
+    fetch.assert_not_called()
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["counts"] == {"MATCHED": 1}
+    (stored,) = state["collections"]
+    first, second = results(api, migration_id, stored["id"])
+    assert [first["position"], second["position"]] == [0, 1]
+    assert first["match"] == second["match"]
+    fetch.assert_called_once()
+    upstream.assert_called_once()
+    assert upstream.call_args.args[0].method == "GET"
