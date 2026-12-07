@@ -178,16 +178,13 @@ def _destinations(
     return destinations
 
 
-def build_import_plan(
-    session: Session, migration: Migration, *, copy_likes_to_playlist: bool
-) -> tuple[ImportPlan, bool]:
-    account_id, connected = session.execute(
-        select(
-            Connection.external_user_id,
-            (Connection.provider == PROVIDER)
-            & (Connection.encrypted_credentials != b""),
-        ).where(Connection.id == migration.target_connection_id)
-    ).one()
+def plan_collections(
+    session: Session,
+    migration: Migration,
+    *,
+    copy_likes_to_playlist: bool = False,
+    require_complete: bool = True,
+) -> list[PlannedCollection]:
     playlists = session.scalars(
         select(Playlist)
         .where(Playlist.migration_id == migration.id)
@@ -201,7 +198,9 @@ def build_import_plan(
     sources = [
         p for p in playlists if p.source_playlist_id is not None or p.id == likes_id
     ]
-    if not sources or any(playlist.status != "FETCHED" for playlist in sources):
+    if require_complete and (
+        not sources or any(playlist.status != "FETCHED" for playlist in sources)
+    ):
         raise ApiError(409, "import_snapshot_incomplete")
     if copy_likes_to_playlist and likes_id is None:
         raise ApiError(400, "import_likes_not_selected")
@@ -223,12 +222,28 @@ def build_import_plan(
             likes=playlist.id == likes_id,
             copy_likes=copy_likes_to_playlist,
         )
+    return list(collections.values())
+
+
+def build_import_plan(
+    session: Session, migration: Migration, *, copy_likes_to_playlist: bool
+) -> tuple[ImportPlan, bool]:
+    account_id, connected = session.execute(
+        select(
+            Connection.external_user_id,
+            (Connection.provider == PROVIDER)
+            & (Connection.encrypted_credentials != b""),
+        ).where(Connection.id == migration.target_connection_id)
+    ).one()
+    collections = plan_collections(
+        session, migration, copy_likes_to_playlist=copy_likes_to_playlist
+    )
     return ImportPlan(
         migration_id=migration.id,
         target_connection_id=migration.target_connection_id,
         target_account_id=account_id,
         copy_likes_to_playlist=copy_likes_to_playlist,
-        collections=list(collections.values()),
+        collections=collections,
     ), connected
 
 

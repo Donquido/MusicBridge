@@ -8,6 +8,7 @@ from app.api.errors import ApiError
 from app.database.models import Connection
 from app.database.queries import read_credentials, save_connection
 from app.providers import spotify, yandex
+from app.services.local_data import erase_connection_data
 
 router = APIRouter(prefix="/api/connections", tags=["connections"])
 
@@ -60,40 +61,36 @@ def list_connections(request: Request) -> list[ConnectionInfo]:
 
 @router.post("/yandex")
 def connect_yandex(body: YandexToken, request: Request) -> ConnectionInfo:
-    token = body.token.get_secret_value()
-    account = yandex.get_account(token)
-    try:
-        with Session(request.app.state.database_engine) as session, session.begin():
-            connection = save_connection(
-                session,
-                provider=yandex.PROVIDER,
-                external_user_id=account.external_user_id,
-                credentials=token.encode(),
-                display_name=account.display_name,
-            )
-            return ConnectionInfo.model_validate(connection)
-    except IntegrityError:
-        raise ApiError(409, "connection_conflict") from None
+    with request.app.state.account_lock:
+        token = body.token.get_secret_value()
+        account = yandex.get_account(token)
+        try:
+            with Session(request.app.state.database_engine) as session, session.begin():
+                connection = save_connection(
+                    session,
+                    provider=yandex.PROVIDER,
+                    external_user_id=account.external_user_id,
+                    credentials=token.encode(),
+                    display_name=account.display_name,
+                )
+                return ConnectionInfo.model_validate(connection)
+        except IntegrityError:
+            raise ApiError(409, "connection_conflict") from None
 
 
 @router.get("/{connection_id}/collections")
 def list_collections(connection_id: int, request: Request) -> list[yandex.Collection]:
-    with Session(request.app.state.database_engine) as session:
-        connection = active_connection(session, connection_id)
-        if connection.provider != yandex.PROVIDER:
-            raise ApiError(404, "collections_not_available")
-        token = read_credentials(connection).decode()
-        external_user_id = connection.external_user_id
-    return yandex.get_collections(token, external_user_id)
+    with request.app.state.yandex_read_lock:
+        with Session(request.app.state.database_engine) as session:
+            connection = active_connection(session, connection_id)
+            if connection.provider != yandex.PROVIDER:
+                raise ApiError(404, "collections_not_available")
+            token = read_credentials(connection).decode()
+            external_user_id = connection.external_user_id
+        return yandex.get_collections(token, external_user_id)
 
 
 @router.delete("/{connection_id}", status_code=204)
 def disconnect(connection_id: int, request: Request) -> Response:
-    with Session(request.app.state.database_engine) as session, session.begin():
-        connection = active_connection(session, connection_id)
-        # Clear the token while keeping old migration foreign keys valid.
-        connection.encrypted_credentials = b""
-        if connection.provider == spotify.PROVIDER:
-            connection.display_name = None
-            connection.external_user_id = f"disconnected:{connection.id}"
+    erase_connection_data(request, connection_id)
     return Response(status_code=204)

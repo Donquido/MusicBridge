@@ -2,6 +2,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
+from threading import Lock
 
 import httpx
 from fastapi import FastAPI, Request
@@ -15,6 +16,7 @@ from app.api.errors import ApiError
 from app.api.matches import router as matches_router
 from app.api.migrations import router as migrations_router
 from app.api.read_probe import router as read_probe_router
+from app.api.reports import router as reports_router
 from app.api.spotify_auth import SpotifyAuthorization, open_spotify_read_session
 from app.api.spotify_auth import router as spotify_router
 from app.config import Settings
@@ -52,6 +54,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             httpx.Client(timeout=config.http_timeout) as http,
             application_logging(config.log_level),
         ):
+            app.state.account_lock = Lock()
+            app.state.yandex_read_lock = Lock()
             app.state.spotify_authorization = SpotifyAuthorization()
             app.state.spotify_client = (
                 spotify.SpotifyClient(
@@ -89,6 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(read_probe_router)
     app.include_router(migrations_router)
     app.include_router(matches_router)
+    app.include_router(reports_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> Response:

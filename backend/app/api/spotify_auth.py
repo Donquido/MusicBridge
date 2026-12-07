@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 from time import monotonic, time
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import APIRouter, Request
@@ -51,7 +52,19 @@ class SpotifyAuthorization:
     def __init__(self) -> None:
         self._pending: PendingAuthorization | None = None
         self._state_lock = Lock()
-        self.refresh_lock = Lock()
+        self._connection_locks: WeakValueDictionary[int, Lock] = WeakValueDictionary()
+
+    def connection_lock(self, connection_id: int) -> Lock:
+        with self._state_lock:
+            lock = self._connection_locks.get(connection_id)
+            if lock is None:
+                lock = Lock()
+                self._connection_locks[connection_id] = lock
+            return lock
+
+    def clear(self) -> None:
+        with self._state_lock:
+            self._pending = None
 
     def begin(self) -> PendingAuthorization:
         with self._state_lock:
@@ -84,7 +97,8 @@ def _spotify(request: Request) -> SpotifyClient:
 @router.get("/api/auth/spotify", status_code=302, response_class=RedirectResponse)
 def start_spotify(request: Request) -> RedirectResponse:
     client = _spotify(request)
-    pending = request.app.state.spotify_authorization.begin()
+    with request.app.state.account_lock:
+        pending = request.app.state.spotify_authorization.begin()
     response = RedirectResponse(
         client.authorization_url(pending.state, pending.verifier), 302
     )
@@ -107,26 +121,29 @@ def spotify_callback(request: Request) -> RedirectResponse:
     states = request.query_params.getlist("state")
     if len(states) != 1:
         raise ApiError(400, "spotify_invalid_state")
-    verifier = authorization.consume(states[0], request.cookies.get(STATE_COOKIE, ""))
-    if "error" in request.query_params:
-        raise ApiError(400, "spotify_authorization_denied")
-    codes = request.query_params.getlist("code")
-    if len(codes) != 1 or not codes[0]:
-        raise ApiError(400, "spotify_missing_code")
+    with request.app.state.account_lock:
+        verifier = authorization.consume(
+            states[0], request.cookies.get(STATE_COOKIE, "")
+        )
+        if "error" in request.query_params:
+            raise ApiError(400, "spotify_authorization_denied")
+        codes = request.query_params.getlist("code")
+        if len(codes) != 1 or not codes[0]:
+            raise ApiError(400, "spotify_missing_code")
 
-    tokens = client.exchange_code(codes[0], verifier)
-    account = client.profile(tokens.access_token)
-    try:
-        with Session(request.app.state.database_engine) as session, session.begin():
-            save_connection(
-                session,
-                provider=PROVIDER,
-                external_user_id=account.account_id,
-                credentials=tokens.model_dump_json().encode(),
-                display_name=account.display_name,
-            )
-    except IntegrityError:
-        raise ApiError(409, "connection_conflict") from None
+        tokens = client.exchange_code(codes[0], verifier)
+        account = client.profile(tokens.access_token)
+        try:
+            with Session(request.app.state.database_engine) as session, session.begin():
+                save_connection(
+                    session,
+                    provider=PROVIDER,
+                    external_user_id=account.account_id,
+                    credentials=tokens.model_dump_json().encode(),
+                    display_name=account.display_name,
+                )
+        except IntegrityError:
+            raise ApiError(409, "connection_conflict") from None
 
     response = RedirectResponse("/api/connections", 303)
     response.delete_cookie(
@@ -158,6 +175,7 @@ class SpotifySession:
         self.ciphertext = connection.encrypted_credentials
 
     def _checked_profile(self, access_token: str) -> Account:
+        self._ensure_connected()
         account = self.client.profile(access_token)
         if account.account_id != self.account_id:
             raise ReauthorizationRequired
@@ -185,8 +203,10 @@ class SpotifySession:
         self.ciphertext = new_ciphertext
 
     def _refresh_profile(self) -> Account:
+        self._ensure_connected()
         tokens = self.client.refresh(self.tokens)
         try:
+            self._ensure_connected()
             account = self.client.profile(tokens.access_token)
         except SpotifyError:
             # Keep a rotated refresh token even if Spotify's profile endpoint fails.
@@ -208,6 +228,7 @@ class SpotifySession:
     def get(
         self, path: str, params: dict[str, str], *, budget: RequestBudget | None = None
     ) -> httpx.Response:
+        self._ensure_connected()
         if self.tokens.expires_at > time():
             try:
                 return self.client.api_request(
@@ -399,7 +420,7 @@ def open_spotify_read_session(
 ) -> Iterator[SpotifySession]:
     if client is None:
         raise ApiError(503, "spotify_not_configured")
-    with authorization.refresh_lock:
+    with authorization.connection_lock(connection_id):
         with Session(engine) as session:
             connection = active_connection(session, connection_id)
             if connection.provider != PROVIDER:

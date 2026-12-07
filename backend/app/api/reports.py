@@ -1,0 +1,119 @@
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.errors import ApiError
+from app.database.models import Migration
+from app.services.import_report import ImportReport, Outcome, build_report, iso_utc
+from app.services.local_data import delete_migration_history, erase_connection_data
+
+router = APIRouter(prefix="/api", tags=["reports"])
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+@router.get("/migrations")
+def migration_history(
+    request: Request,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> JSONResponse:
+    with Session(request.app.state.database_engine) as session:
+        total = session.scalar(select(func.count()).select_from(Migration))
+        items = session.execute(
+            select(
+                Migration.id,
+                Migration.status,
+                Migration.created_at,
+                Migration.completed_at,
+            )
+            .order_by(Migration.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return JSONResponse(
+            {
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "items": [
+                    {
+                        "id": migration_id,
+                        "status": status,
+                        "created_at": iso_utc(created),
+                        "completed_at": iso_utc(completed),
+                    }
+                    for migration_id, status, created, completed in items
+                ],
+            },
+            headers=NO_STORE,
+        )
+
+
+def _report(request: Request, migration_id: int) -> ImportReport:
+    with Session(request.app.state.database_engine) as session:
+        migration = session.get(Migration, migration_id)
+        if migration is None:
+            raise ApiError(404, "migration_not_found")
+        return build_report(session, migration)
+
+
+@router.get("/migrations/{migration_id}/report")
+def migration_report(
+    migration_id: int,
+    request: Request,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    outcome: Outcome | None = None,
+    q: Annotated[str | None, Query(max_length=250)] = None,
+) -> JSONResponse:
+    report = _report(request, migration_id)
+    rows = report.positions
+    if outcome is not None:
+        rows = [row for row in rows if row["outcome"] == outcome]
+    needle = q.strip().casefold() if q else ""
+    if needle:
+        rows = [row for row in rows if needle in (row["source_title"] or "").casefold()]
+    return JSONResponse(
+        {
+            **report.summary,
+            "destinations": report.destinations,
+            "positions": {
+                "total": len(rows),
+                "offset": offset,
+                "limit": limit,
+                "items": rows[offset : offset + limit],
+            },
+        },
+        headers=NO_STORE,
+    )
+
+
+@router.get("/migrations/{migration_id}/report/export")
+def export_report(
+    migration_id: int,
+    request: Request,
+    output: Annotated[Literal["csv", "json"], Query(alias="format")] = "json",
+) -> Response:
+    report = _report(request, migration_id)
+    headers = {
+        **NO_STORE,
+        "Content-Disposition": f'attachment; filename="migration-{migration_id}.{output}"',
+    }
+    if output == "csv":
+        return Response(report.csv(), media_type="text/csv", headers=headers)
+    return JSONResponse(report.export(), headers=headers)
+
+
+@router.delete("/migrations/{migration_id}", status_code=204)
+def remove_history(migration_id: int, request: Request) -> Response:
+    delete_migration_history(request, migration_id)
+    return Response(status_code=204)
+
+
+@router.delete("/data", status_code=204)
+def clear_local_data(request: Request) -> Response:
+    erase_connection_data(request)
+    return Response(status_code=204)

@@ -2,7 +2,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import time
 from typing import Literal
 
@@ -74,6 +74,8 @@ class MigrationWorker:
         self._wake = Event()
         self._stop = Event()
         self._write_lock = Lock()
+        self._idle = Condition(self._write_lock)
+        self._executing_id: int | None = None
         self._thread = Thread(target=self._run, name="musicbridge-migration")
         self.available = False
 
@@ -130,6 +132,10 @@ class MigrationWorker:
         except IntegrityError:
             raise ApiError(409, "migration_already_active") from None
         self.wake()
+
+    def wait_for_migrations(self, migration_ids: set[int]) -> None:
+        with self._idle:
+            self._idle.wait_for(lambda: self._executing_id not in migration_ids)
 
     def wake(self) -> None:
         self._wake.set()
@@ -236,6 +242,7 @@ class MigrationWorker:
             if migration.status not in RUNNING:
                 return None, None
             session.flush()
+            self._executing_id = migration.id
             session.expunge(migration)
             return migration, None
 
@@ -248,7 +255,12 @@ class MigrationWorker:
             if migration is None:
                 self._wake.wait(delay)
                 continue
-            self._execute(migration)
+            try:
+                self._execute(migration)
+            finally:
+                with self._idle:
+                    self._executing_id = None
+                    self._idle.notify_all()
 
     def _execute(self, migration: Migration) -> None:
         migration_id = migration.id

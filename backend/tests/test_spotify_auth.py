@@ -178,12 +178,7 @@ def test_pkce_profile_encryption_and_local_disconnect(
     assert api.get("/api/connections/1/profile").status_code == 404
     assert upstream.call_count == 3
     with Session(api.app.state.database_engine) as session:
-        record = session.get(Connection, 1)
-        assert record is not None
-        assert record.encrypted_credentials == b""
-        assert (
-            record.display_name is None and record.external_user_id != "account-stable"
-        )
+        assert session.get(Connection, 1) is None
     observed = callback.text + profile_result.text + capsys.readouterr().err
     assert not any(secret in observed for secret in (CODE, ACCESS, REFRESH, verifier))
 

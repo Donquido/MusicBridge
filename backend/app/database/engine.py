@@ -38,6 +38,7 @@ def create_database_engine(database_url: str | None = None) -> Engine:
             if cursor.fetchone() != ("wal",):
                 raise RuntimeError("SQLite could not enable WAL mode")
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA secure_delete=ON")
         finally:
             cursor.close()
             connection.autocommit = False

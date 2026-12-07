@@ -175,18 +175,19 @@ def read_probe(
 ) -> dict[str, object]:
     """Sample source tracks and check Spotify reads without changing either library."""
     response.headers["Cache-Control"] = "no-store"
-    with Session(request.app.state.database_engine) as session:
-        connection = active_connection(session, yandex_connection_id)
-        if connection.provider != yandex.PROVIDER:
-            raise ApiError(400, "yandex_connection_required")
-        token = read_credentials(connection).decode()
-        user_id = connection.external_user_id
-    try:
-        tracks, lookup_count = yandex.sample_tracks(
-            token, user_id, yandex_collection_id, sample_size
-        )
-    except yandex.CollectionNotFoundError:
-        raise ApiError(404, "yandex_collection_not_found") from None
+    with request.app.state.yandex_read_lock:
+        with Session(request.app.state.database_engine) as session:
+            connection = active_connection(session, yandex_connection_id)
+            if connection.provider != yandex.PROVIDER:
+                raise ApiError(400, "yandex_connection_required")
+            token = read_credentials(connection).decode()
+            user_id = connection.external_user_id
+        try:
+            tracks, lookup_count = yandex.sample_tracks(
+                token, user_id, yandex_collection_id, sample_size
+            )
+        except yandex.CollectionNotFoundError:
+            raise ApiError(404, "yandex_collection_not_found") from None
 
     with spotify_read_session(spotify_connection_id, request) as reader:
         probe = SpotifyReadProbe(reader)

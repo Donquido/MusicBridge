@@ -138,7 +138,7 @@ def test_connect_list_collections_and_disconnect(
     assert api.get("/api/connections/1/collections").status_code == 404
     assert api.delete("/api/connections/1").status_code == 404
     with Session(engine) as session:
-        assert session.scalar(select(Connection.encrypted_credentials)) == b""
+        assert session.get(Connection, 1) is None
 
     assert [entry.args for entry in external_http.call_args_list] == [
         ("GET", ACCOUNT_URL),
@@ -236,7 +236,7 @@ def test_wrong_key_does_not_overwrite_existing_credentials(
         assert session.scalar(select(Connection.encrypted_credentials)) == original
 
 
-def test_disconnect_keeps_referenced_account_and_requires_no_key(
+def test_disconnect_removes_referenced_history_and_requires_no_key(
     api: TestClient,
     external_http: Mock,
     monkeypatch: pytest.MonkeyPatch,
@@ -255,16 +255,12 @@ def test_disconnect_keeps_referenced_account_and_requires_no_key(
         assert api.get("/api/connections").json() == []
         with engine.connect() as conn:
             assert (
-                conn.exec_driver_sql(
-                    "SELECT source_connection_id FROM migrations"
-                ).scalar_one()
-                == 1
+                conn.exec_driver_sql("SELECT count(*) FROM migrations").scalar_one()
+                == 0
             )
             assert (
-                conn.exec_driver_sql(
-                    "SELECT encrypted_credentials FROM connections"
-                ).scalar_one()
-                == b""
+                conn.exec_driver_sql("SELECT count(*) FROM connections").scalar_one()
+                == 0
             )
     finally:
         engine.dispose()
