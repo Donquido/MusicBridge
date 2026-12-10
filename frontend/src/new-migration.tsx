@@ -16,7 +16,7 @@ export function NewMigration({
   onStarted,
 }: {
   connections: Connection[];
-  onStarted: () => void;
+  onStarted: (id: number) => void;
 }) {
   const sources = connections.filter((item) => item.provider === "yandex");
   const targets = connections.filter((item) => item.provider === "spotify");
@@ -102,7 +102,7 @@ export function NewMigration({
         setDraft(id);
       }
       await api.start(id);
-      onStarted();
+      onStarted(id);
     } catch (error) {
       setFailure(asMessage(error));
     } finally {

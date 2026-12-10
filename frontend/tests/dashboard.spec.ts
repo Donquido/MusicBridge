@@ -79,6 +79,22 @@ async function mockApi(page: Page, initialAccounts = accounts) {
     }
     if (pathname === "/api/migrations" && method === "POST")
       return route.fulfill({ status: 201, json: { id: 12 } });
+    if (pathname === "/api/migrations/12/progress" && method === "GET") {
+      return route.fulfill({
+        json: {
+          id: 12,
+          status: "FETCHING",
+          phase: "FETCHING",
+          total: null,
+          processed: 0,
+          counts: {},
+          import_counts: null,
+          current_track: null,
+          error: null,
+          resume_at: null,
+        },
+      });
+    }
     if (pathname === "/api/migrations/12/start" && method === "POST") {
       if (startFails) {
         startFails = false;
@@ -189,8 +205,10 @@ test("previews one, many or all playlists and retries a saved draft without writ
   await expect(page.getByText("Черновик №12 сохранён.")).toBeVisible();
   await page.getByRole("button", { name: "Повторить запуск" }).click();
   await expect(
-    page.getByRole("heading", { name: "Перенос медиатеки" }),
+    page.getByRole("heading", { name: "Миграция №12" }),
   ).toBeVisible();
+  await expect(page).toHaveURL(/#migration\/12$/);
+  await expect(page.getByText("Общий объём уточняется.")).toBeVisible();
   const actions = calls.filter((call) => call.method === "POST");
   expect(actions).toEqual([
     {

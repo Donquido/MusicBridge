@@ -25,6 +25,8 @@ import {
 } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
+import { migrationHref, MigrationStatus } from "./migration-status";
+import { ProgressScreen } from "./migration-progress";
 import { NewMigration } from "./new-migration";
 
 const pages = [
@@ -35,30 +37,17 @@ const pages = [
 type Page = (typeof pages)[number]["id"];
 type Theme = "light" | "dark";
 const pageSize = 10;
-const statusLabels: Record<string, string> = {
-  CREATED: "Черновик",
-  FETCHING: "Чтение коллекций",
-  MATCHING: "Поиск совпадений",
-  AWAITING_REVIEW: "Нужна проверка",
-  READY: "Готово к импорту",
-  IMPORTING: "Импорт",
-  COMPLETED: "Завершена",
-  COMPLETED_WITH_ERRORS: "Завершена с ошибками",
-  PAUSED: "На паузе",
-  WAITING_RATE_LIMIT: "Ожидание Spotify",
-  WAITING_QUOTA: "Ожидание квоты Spotify",
-  WAITING_PLAYLIST_RESOLUTION: "Нужно подтвердить плейлист",
-  FAILED: "Ошибка",
-  CANCELLED: "Отменена",
-};
-
 const dateFormat = new Intl.DateTimeFormat("ru-RU", {
   dateStyle: "medium",
   timeStyle: "short",
 });
 
-function readPage(): Page {
+function readPage(): Page | number {
   const page = window.location.hash.slice(1);
+  const migration = /^migration\/([1-9]\d*)$/.exec(page);
+  if (migration && Number.isSafeInteger(Number(migration[1]))) {
+    return Number(migration[1]);
+  }
   return pages.find((item) => item.id === page)?.id ?? "overview";
 }
 
@@ -79,21 +68,6 @@ function readCallback() {
   return null;
 }
 
-function Status({ migration }: { migration: Migration }) {
-  const tone =
-    migration.status === "FAILED" ||
-    migration.status === "COMPLETED_WITH_ERRORS"
-      ? "red"
-      : migration.status === "CREATED" || migration.status === "CANCELLED"
-        ? "neutral"
-        : "green";
-  return (
-    <span className={`status-pill ${tone}`}>
-      {statusLabels[migration.status] ?? "Статус неизвестен"}
-    </span>
-  );
-}
-
 function ActiveMigration({
   migration,
   loading,
@@ -106,24 +80,32 @@ function ActiveMigration({
       <div className="section-heading">
         <h2 id="active-title">Активная задача</h2>
       </div>
-      <Card className="active-card">
-        <span className="list-icon">
-          <Activity size={21} aria-hidden />
-        </span>
+      <Card className="active-card-shell">
         {migration ? (
-          <>
+          <a
+            className="active-card migration-link"
+            href={migrationHref(migration.id)}
+          >
+            <span className="list-icon">
+              <Activity size={21} aria-hidden />
+            </span>
             <div className="row-label">
               <strong>Миграция №{migration.id}</strong>
               <time className="muted small" dateTime={migration.created_at}>
                 {dateFormat.format(new Date(migration.created_at))}
               </time>
             </div>
-            <Status migration={migration} />
-          </>
+            <MigrationStatus status={migration.status} />
+          </a>
         ) : (
-          <p className="muted" role={loading ? "status" : undefined}>
-            {loading ? "Проверяем задачи…" : "Нет активных задач"}
-          </p>
+          <div className="active-card">
+            <span className="list-icon">
+              <Activity size={21} aria-hidden />
+            </span>
+            <p className="muted" role={loading ? "status" : undefined}>
+              {loading ? "Проверяем задачи…" : "Нет активных задач"}
+            </p>
+          </div>
         )}
       </Card>
     </section>
@@ -170,20 +152,25 @@ function MigrationHistory({
           ) : (
             <ul>
               {history.items.map((migration) => (
-                <li key={migration.id} className="history-row">
-                  <span className="list-icon">
-                    <Clock3 size={18} aria-hidden />
-                  </span>
-                  <div className="row-label">
-                    <strong>Миграция №{migration.id}</strong>
-                    <time
-                      className="muted small"
-                      dateTime={migration.created_at}
-                    >
-                      {dateFormat.format(new Date(migration.created_at))}
-                    </time>
-                  </div>
-                  <Status migration={migration} />
+                <li key={migration.id}>
+                  <a
+                    className="history-row migration-link"
+                    href={migrationHref(migration.id)}
+                  >
+                    <span className="list-icon">
+                      <Clock3 size={18} aria-hidden />
+                    </span>
+                    <div className="row-label">
+                      <strong>Миграция №{migration.id}</strong>
+                      <time
+                        className="muted small"
+                        dateTime={migration.created_at}
+                      >
+                        {dateFormat.format(new Date(migration.created_at))}
+                      </time>
+                    </div>
+                    <MigrationStatus status={migration.status} />
+                  </a>
                 </li>
               ))}
             </ul>
@@ -223,6 +210,8 @@ function MigrationHistory({
 
 export function App() {
   const [page, setPage] = useState(readPage);
+  const migrationId = typeof page === "number" ? page : null;
+  const viewingProgress = migrationId !== null;
   const [theme, setTheme] = useState(readTheme);
   const [callback] = useState(readCallback);
   const [connections, setConnections] = useState<Connection[] | null>(null);
@@ -259,6 +248,7 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    if (viewingProgress) return;
     const controller = new AbortController();
     setLoadingConnections(true);
     setConnectionError("");
@@ -271,9 +261,10 @@ export function App() {
         if (!controller.signal.aborted) setLoadingConnections(false);
       });
     return () => controller.abort();
-  }, [revision]);
+  }, [revision, viewingProgress]);
 
   useEffect(() => {
+    if (viewingProgress) return;
     const controller = new AbortController();
     setLoadingHistory(true);
     setHistoryError("");
@@ -286,19 +277,20 @@ export function App() {
         if (!controller.signal.aborted) setLoadingHistory(false);
       });
     return () => controller.abort();
-  }, [offset, revision]);
+  }, [offset, revision, viewingProgress]);
 
   function refresh() {
     setRevision((value) => value + 1);
   }
 
-  function onStarted() {
+  function onStarted(id: number) {
     setOffset(0);
-    refresh();
-    window.location.hash = "overview";
+    window.location.hash = migrationHref(id);
   }
 
-  const pageTitle = pages.find((item) => item.id === page)?.title;
+  const pageTitle = viewingProgress
+    ? "Прогресс"
+    : pages.find((item) => item.id === page)?.title;
   const themeLabel =
     theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
   const historyView = (
@@ -343,7 +335,9 @@ export function App() {
               aria-label="Обновить данные"
               title="Обновить данные"
               onClick={refresh}
-              disabled={loadingConnections || loadingHistory}
+              disabled={
+                !viewingProgress && (loadingConnections || loadingHistory)
+              }
             >
               <RefreshCw aria-hidden />
             </Button>
@@ -399,6 +393,13 @@ export function App() {
             )}
             {historyView}
           </>
+        )}
+        {migrationId !== null && (
+          <ProgressScreen
+            key={migrationId}
+            id={migrationId}
+            revision={revision}
+          />
         )}
         {page === "history" && (
           <div className="subpage">

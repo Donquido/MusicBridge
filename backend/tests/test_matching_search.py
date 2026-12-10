@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic, sleep, time
@@ -666,3 +667,67 @@ def test_worker_reads_source_and_matches_unique_tracks(
     fetch.assert_called_once()
     upstream.assert_called_once()
     assert upstream.call_args.args[0].method == "GET"
+
+
+def test_progress_reports_current_track_and_unique_work_while_waiting(
+    api: TestClient, upstream: Mock
+) -> None:
+    migration_id, _ = snapshot(api, source_track(), source_track("22"))
+    resume_at = time() + 120
+    with api.app.state.migration_worker.write() as session:
+        first, current = session.scalars(select(Track.id).order_by(Track.id)).all()
+        migration = session.get_one(Migration, migration_id)
+        migration.status = "WAITING_RATE_LIMIT"
+        migration.resume_at = resume_at
+        migration.error_message = "spotify_rate_limited"
+        migration.current_track_id = current
+        session.add_all(
+            [
+                Match(migration_id=migration_id, track_id=first, status="MATCHED"),
+                Match(
+                    migration_id=migration_id,
+                    track_id=current,
+                    status="ERROR",
+                    error_message="spotify_rate_limited",
+                ),
+            ]
+        )
+
+    response = api.get(f"/api/migrations/{migration_id}/progress")
+    assert (
+        response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    )
+    body = response.json()
+    assert body["status"] == "WAITING_RATE_LIMIT" and body["phase"] == "MATCHING"
+    assert body["error"] == "spotify_rate_limited"
+    assert datetime.fromisoformat(body["resume_at"]).timestamp() == pytest.approx(
+        resume_at, abs=1e-6
+    )
+    assert body["current_track"] == {"title": "Numb", "artists": ["Linkin Park"]}
+    assert (body["processed"], body["total"]) == (1, 2)
+    assert body["counts"] == {"ERROR": 1, "MATCHED": 1}
+    upstream.assert_not_called()
+
+
+def test_fetch_progress_counts_positions_and_only_reports_known_total(
+    api: TestClient, upstream: Mock
+) -> None:
+    migration_id, (likes, playlist) = snapshot(api, source_track())
+    worker = api.app.state.migration_worker
+    with worker.write() as session:
+        migration = session.get_one(Migration, migration_id)
+        migration.status = "PAUSED"
+        migration.phase = "FETCHING"
+        session.get_one(Playlist, playlist).source_count = 4
+
+    path = f"/api/migrations/{migration_id}/progress"
+    first = api.get(path).json()
+    assert (first["processed"], first["total"]) == (3, None)
+    with worker.write() as session:
+        session.get_one(Playlist, likes).source_count = 1
+
+    next_state = api.get(path).json()
+    assert (next_state["processed"], next_state["total"]) == (3, 5)
+    assert next_state["current_track"] is None
+    assert api.get("/api/migrations/999/progress").status_code == 404
+    upstream.assert_not_called()

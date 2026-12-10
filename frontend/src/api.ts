@@ -22,6 +22,28 @@ export interface Migration {
   completed_at: string | null;
 }
 
+export type MigrationAction = "pause" | "resume" | "cancel" | "retry";
+
+export interface MigrationProgress {
+  id: number;
+  status: string;
+  phase: string;
+  error: string | null;
+  resume_at: string | null;
+  current_track: { title: string; artists: string[] } | null;
+  total: number | null;
+  processed: number;
+  counts: Record<string, number>;
+  import_counts: {
+    added: number;
+    already_present: number;
+    skipped: number;
+    not_found: number;
+    errors: number;
+    pending: number;
+  } | null;
+}
+
 export interface History {
   total: number;
   offset: number;
@@ -57,6 +79,21 @@ const errors: Record<string, string> = {
     "Уже есть активная миграция. Запуск станет доступен, когда она завершится.",
   connection_not_found:
     "Это подключение больше недоступно. Обнови список аккаунтов.",
+  migration_not_found: "Миграция не найдена.",
+  migration_invalid_transition:
+    "Состояние миграции изменилось. Проверь доступные действия.",
+  migration_waiting: "Продолжение станет доступно после окончания ожидания.",
+  migration_internal_error:
+    "Приложение прервало обработку из-за внутренней ошибки.",
+  spotify_rate_limited: "Spotify ограничил частоту запросов.",
+  spotify_quota_exceeded: "Квота Spotify исчерпана.",
+  spotify_timeout: "Spotify не ответил вовремя.",
+  spotify_unavailable: "Spotify сейчас недоступен.",
+  spotify_playlist_creation_unknown:
+    "Spotify не подтвердил создание плейлиста. Требуется ручное разрешение.",
+  spotify_playlist_content_conflict:
+    "Содержимое плейлиста изменилось. Импорт приостановлен.",
+  yandex_incomplete_collection: "Яндекс Музыка вернула неполную коллекцию.",
   validation_error: "Проверь введённые данные.",
 };
 
@@ -66,11 +103,20 @@ export function errorMessage(code: string | undefined) {
     : "Проверь, что backend запущен, и попробуй ещё раз.";
 }
 
+export class ApiRequestError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(errorMessage(body?.error?.code));
+    throw new ApiRequestError(response.status, errorMessage(body?.error?.code));
   }
   return response.json();
 }
@@ -98,6 +144,12 @@ export const api = {
     request<History>(`/api/migrations?offset=${offset}&limit=${limit}`, {
       signal,
     }),
+  progress: (id: number, signal: AbortSignal) =>
+    request<MigrationProgress>(`/api/migrations/${id}/progress`, { signal }),
+  migrationAction: (id: number, action: MigrationAction) =>
+    post<Pick<MigrationProgress, "status" | "resume_at" | "error">>(
+      `/api/migrations/${id}/${action}`,
+    ),
   create: (selection: SourceSelection) =>
     post<{ id: number }>("/api/migrations", selection),
   start: (id: number) => post<{ id: number }>(`/api/migrations/${id}/start`),

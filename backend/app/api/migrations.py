@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import Select, and_, func, select
 from sqlalchemy.orm import Session
@@ -28,6 +28,7 @@ from app.services.import_plan import (
 )
 from app.services.liked_import import liked_items_for, queue_liked_import
 from app.services.matching import match_summary, pending_count, track_summary
+from app.services.migration_progress import migration_progress
 from app.services.migration_worker import Action
 from app.services.playlist_creation import (
     SKIPPED,
@@ -156,6 +157,18 @@ def get_migration(migration_id: int, request: Request) -> dict[str, object]:
         if migration is None:
             raise ApiError(404, "migration_not_found")
         return _snapshot(session, migration)
+
+
+@router.get("/{migration_id}/progress")
+def get_migration_progress(
+    migration_id: int, request: Request, response: Response
+) -> dict[str, object]:
+    with Session(request.app.state.database_engine) as session:
+        migration = session.get(Migration, migration_id)
+        if migration is None:
+            raise ApiError(404, "migration_not_found")
+        response.headers["Cache-Control"] = "no-store"
+        return migration_progress(session, migration)
 
 
 def _command(migration_id: int, action: Action, request: Request) -> dict[str, object]:

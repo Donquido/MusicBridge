@@ -158,7 +158,9 @@ def _result(
     return "pending", decision.lower() if decision != "READY" else None
 
 
-def build_report(session: Session, migration: Migration) -> ImportReport:
+def build_report(
+    session: Session, migration: Migration, *, for_progress: bool = False
+) -> ImportReport:
     saved = migration.confirmed_import
     collections = (
         ConfirmedImport.model_validate(saved).plan.collections
@@ -171,15 +173,17 @@ def build_report(session: Session, migration: Migration) -> ImportReport:
             select(Playlist).where(Playlist.migration_id == migration.id)
         )
     }
-    source_tracks = dict(
-        session.execute(
-            select(Track.id, Track.title)
-            .join(PlaylistItem, PlaylistItem.track_id == Track.id)
-            .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
-            .where(Playlist.migration_id == migration.id)
-            .distinct()
-        ).all()
-    )
+    source_tracks = {}
+    if not for_progress:
+        source_tracks = dict(
+            session.execute(
+                select(Track.id, Track.title)
+                .join(PlaylistItem, PlaylistItem.track_id == Track.id)
+                .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
+                .where(Playlist.migration_id == migration.id)
+                .distinct()
+            ).all()
+        )
     journal = {
         (
             item.target_playlist_id,
@@ -223,24 +227,26 @@ def build_report(session: Session, migration: Migration) -> ImportReport:
                     destination.kind,
                     entry,
                     playlist,
-                    migration.status == "CANCELLED",
+                    # A cancelled import report treats unfinished positions as skipped.
+                    migration.status == "CANCELLED" and not for_progress,
                 )
                 destination_counts[outcome] += 1
-                positions.append(
-                    {
-                        "playlist_id": collection.playlist_id,
-                        "destination": destination.kind,
-                        "source_position": position.source_position,
-                        "source_track_id": position.source_track_id,
-                        "source_title": source_tracks.get(position.source_track_id),
-                        "target_position": entry.target_position if entry else None,
-                        "outcome": outcome,
-                        "reason": reason,
-                        "journal_status": entry.status
-                        if entry and _code(entry.status.lower())
-                        else None,
-                    }
-                )
+                if not for_progress:
+                    positions.append(
+                        {
+                            "playlist_id": collection.playlist_id,
+                            "destination": destination.kind,
+                            "source_position": position.source_position,
+                            "source_track_id": position.source_track_id,
+                            "source_title": source_tracks.get(position.source_track_id),
+                            "target_position": entry.target_position if entry else None,
+                            "outcome": outcome,
+                            "reason": reason,
+                            "journal_status": entry.status
+                            if entry and _code(entry.status.lower())
+                            else None,
+                        }
+                    )
             counts.update(destination_counts)
             destinations.append(
                 {
@@ -265,7 +271,7 @@ def build_report(session: Session, migration: Migration) -> ImportReport:
         "unique_source_tracks": len(unique_source_tracks),
         "source_positions": source_positions,
         "unidentified_source_positions": unidentified_source_positions,
-        "destination_positions": len(positions),
+        "destination_positions": counts.total(),
         "counts": _counts(counts),
     }
     return ImportReport(summary, destinations, positions)

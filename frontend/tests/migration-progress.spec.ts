@@ -1,0 +1,259 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { MigrationAction, MigrationProgress } from "../src/api";
+
+const sample: MigrationProgress = {
+  id: 9,
+  status: "MATCHING",
+  phase: "MATCHING",
+  total: 8,
+  processed: 5,
+  counts: { MATCHED: 2, REVIEW_REQUIRED: 1, NOT_FOUND: 1, ERROR: 1 },
+  import_counts: null,
+  current_track: { title: "Трек для проверки", artists: ["Исполнитель"] },
+  error: null,
+  resume_at: null,
+};
+const progressPath = "/api/migrations/9/progress";
+
+async function mockProgress(page: Page, initial: MigrationProgress = sample) {
+  let snapshot = initial;
+  let reads = 0;
+  let nextError: string | null = null;
+  let nextReadError = false;
+  const actions: string[] = [];
+  const statuses: Record<MigrationAction, string> = {
+    pause: "PAUSED",
+    resume: "MATCHING",
+    cancel: "CANCELLED",
+    retry: "MATCHING",
+  };
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    const method = route.request().method();
+    if (pathname === "/api/connections" && method === "GET") {
+      return route.fulfill({ json: [] });
+    }
+    if (pathname === "/api/migrations" && method === "GET") {
+      const row = {
+        id: snapshot.id,
+        status: snapshot.status,
+        created_at: "2026-12-10T10:00:00Z",
+        completed_at: null,
+      };
+      return route.fulfill({
+        json: { offset: 0, total: 1, active: row, items: [row] },
+      });
+    }
+    if (pathname === progressPath && method === "GET") {
+      reads += 1;
+      if (nextReadError) {
+        nextReadError = false;
+        return route.abort("connectionfailed");
+      }
+      return route.fulfill({ json: snapshot });
+    }
+    const action = pathname.split("/").at(-1) as MigrationAction;
+    if (
+      method === "POST" &&
+      pathname.startsWith("/api/migrations/9/") &&
+      action in statuses
+    ) {
+      actions.push(action);
+      if (nextError) {
+        const code = nextError;
+        nextError = null;
+        return route.fulfill({ status: 409, json: { error: { code } } });
+      }
+      snapshot = {
+        ...snapshot,
+        status: statuses[action],
+        error: null,
+        resume_at: null,
+      };
+      return route.fulfill({ json: snapshot });
+    }
+    throw new Error(`Unexpected request ${method} ${pathname}`);
+  });
+  return {
+    actions,
+    reads: () => reads,
+    update(next: Partial<MigrationProgress>) {
+      snapshot = { ...snapshot, ...next };
+    },
+    failNextAction(code: string) {
+      nextError = code;
+    },
+    failNextRead() {
+      nextReadError = true;
+    },
+  };
+}
+
+test("opens from dashboard and history, polls active progress, and restores after reload", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 360, height: 800 });
+  const server = await mockProgress(page, {
+    ...sample,
+    status: "FETCHING",
+    phase: "FETCHING",
+    processed: 0,
+    total: null,
+    counts: {},
+    current_track: null,
+  });
+  await page.goto("/");
+  await page
+    .getByRole("region", { name: "Активная задача" })
+    .getByRole("link", { name: /Миграция №9/ })
+    .click();
+  await expect(page).toHaveURL(/#migration\/9$/);
+  await expect(page.getByText("Общий объём уточняется.")).toBeVisible();
+  await expect(page.getByRole("progressbar")).toHaveCount(0);
+  server.update(sample);
+  await page.clock.runFor(2000);
+  await expect(page.getByText("Трек для проверки")).toBeVisible();
+  await expect(page.getByText("Исполнитель")).toBeVisible();
+  await expect(page.getByText("Обработано 5 из 8")).toBeVisible();
+  await expect(page.getByRole("progressbar")).toHaveAttribute("value", "62");
+  await expect(page.getByRole("term")).toHaveText([
+    "Точные совпадения",
+    "Спорные совпадения",
+    "Не найдено",
+    "Ошибки",
+  ]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    360,
+  );
+
+  server.update({
+    status: "AWAITING_REVIEW",
+    processed: 8,
+    current_track: null,
+  });
+  await page.clock.runFor(2100);
+  await expect(page.getByText("Нужна проверка")).toBeVisible();
+  const stopped = server.reads();
+  await page.clock.runFor(6500);
+  expect(server.reads()).toBe(stopped);
+  await expect(
+    page.getByRole("button", { name: "Повторить ошибки" }),
+  ).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByRole("progressbar")).toHaveAttribute("value", "100");
+  await page.getByRole("link", { name: "История", exact: true }).click();
+  await page.getByRole("link", { name: /Миграция №9/ }).click();
+  await expect(
+    page.getByRole("heading", { name: "Миграция №9" }),
+  ).toBeVisible();
+});
+
+test("handles waiting, pause, resume, retry, and confirms cancellation", async ({
+  page,
+}) => {
+  const time = new Date("2026-12-10T10:00:00Z");
+  const resumeAt = new Date(time.getTime() + 30_000).toISOString();
+  await page.clock.install({ time });
+  const server = await mockProgress(page, {
+    ...sample,
+    status: "WAITING_RATE_LIMIT",
+    error: "spotify_rate_limited",
+    resume_at: resumeAt,
+  });
+  await page.goto("/#migration/9");
+  const resume = page.getByRole("button", { name: "Продолжить" });
+  await expect(resume).toBeDisabled();
+  await expect(
+    page.getByText("Spotify ограничил частоту запросов."),
+  ).toBeVisible();
+  await expect(page.locator("time")).toHaveAttribute("datetime", resumeAt);
+  await page.clock.fastForward(31_000);
+  await expect(resume).toBeEnabled();
+  await resume.click();
+  await expect(page.getByRole("button", { name: "Продолжить" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Приостановить" }).click();
+  await expect(page.getByText("На паузе")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("На паузе")).toBeVisible();
+  await resume.click();
+  await expect(
+    page.getByRole("button", { name: "Приостановить" }),
+  ).toBeVisible();
+
+  server.update({ status: "FAILED", error: "spotify_timeout" });
+  await page.clock.runFor(2200);
+  await expect(page.getByText("Spotify не ответил вовремя.")).toBeVisible();
+  const retry = page.getByRole("button", { name: "Повторить ошибки" });
+  server.failNextAction("migration_already_active");
+  await retry.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Уже есть активная миграция",
+  );
+  await retry.click();
+  await expect(
+    page.getByRole("button", { name: "Приостановить" }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Отменить миграцию" }).click();
+  await expect(
+    page.getByText(/Уже добавленная музыка останется/),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Назад" }).click();
+  expect(server.actions).not.toContain("cancel");
+  await page.getByRole("button", { name: "Отменить миграцию" }).click();
+  await page.getByRole("button", { name: "Подтвердить отмену" }).click();
+  await expect(page.getByText("Отменена")).toBeVisible();
+  await expect(page.getByText("Нет доступных действий.")).toBeVisible();
+  expect(server.actions).toEqual([
+    "resume",
+    "pause",
+    "resume",
+    "retry",
+    "retry",
+    "cancel",
+  ]);
+});
+
+test("keeps the last snapshot on a failed poll and shows import counts after recovery", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const server = await mockProgress(page);
+  await page.goto("/#migration/9");
+  await expect(page.getByText("Обработано 5 из 8")).toBeVisible();
+  server.failNextRead();
+  await page.clock.runFor(2100);
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByText("Обработано 5 из 8")).toBeVisible();
+
+  server.update({
+    status: "WAITING_QUOTA",
+    phase: "IMPORTING",
+    error: "spotify_quota_exceeded",
+    resume_at: null,
+    current_track: null,
+    processed: 5,
+    total: 7,
+    import_counts: {
+      added: 3,
+      already_present: 1,
+      skipped: 0,
+      not_found: 0,
+      errors: 1,
+      pending: 2,
+    },
+  });
+  await page.clock.runFor(2100);
+  await expect(page.getByText("Обработано 5 из 7")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Результаты импорта" }),
+  ).toBeVisible();
+  await expect(page.getByText(/Квота Spotify исчерпана/)).toBeVisible();
+  await expect(page.locator("time")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Продолжить" })).toBeEnabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(server.actions).toEqual([]);
+});

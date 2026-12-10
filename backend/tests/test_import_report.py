@@ -502,3 +502,23 @@ def test_active_migration_is_included_independently_of_history_page(
     assert history["items"][0]["id"] == 2
     assert history["active"]["id"] == 1
     assert history["active"]["status"] == "PAUSED"
+
+
+def test_import_progress_keeps_pending_positions_after_cancellation(
+    api: TestClient, upstream: Mock
+) -> None:
+    path = "/api/migrations/1/progress"
+    report = api.get(REPORT).json()
+    progress = api.get(path).json()
+    assert progress["phase"] == "IMPORTING"
+    assert progress["error"] == "spotify_timeout"
+    assert progress["import_counts"] == report["counts"]
+    assert (progress["processed"], progress["total"]) == (17, 21)
+
+    assert api.post("/api/migrations/1/cancel").status_code == 200
+    cancelled = api.get(path).json()
+    assert cancelled["status"] == "CANCELLED"
+    assert cancelled["import_counts"] == progress["import_counts"]
+    assert (cancelled["processed"], cancelled["total"]) == (17, 21)
+    assert api.get(REPORT).json()["counts"]["pending"] == 0
+    upstream.assert_not_called()
