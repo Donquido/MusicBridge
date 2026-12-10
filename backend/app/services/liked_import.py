@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession
 from app.database.models import ImportItem, Migration
+from app.logging_config import logger
 from app.providers.spotify import (
     LIBRARY_BATCH_SIZE,
     ReauthorizationRequired,
@@ -215,5 +216,16 @@ def run_liked_import(
                 _save_batch(reader, migration_id, missing, can_run=can_run, write=write)
             with write() as session:
                 session.get_one(Migration, migration_id).rate_limit_retried = False
+            if can_run():
+                logger.info(
+                    "import_batch_processed",
+                    extra={
+                        "migration_id": migration_id,
+                        "phase": "IMPORTING",
+                        "destination": "liked_songs",
+                        "items": len(batch),
+                        "present_on_check": len(batch) - len(missing),
+                    },
+                )
             batch = _next_batch(engine, migration_id)
     return can_run()

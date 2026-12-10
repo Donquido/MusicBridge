@@ -13,7 +13,18 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "event": record.msg,
         }
-        for key in ("status_code", "migration_id", "reason"):
+        for key in (
+            "status_code",
+            "migration_id",
+            "phase",
+            "status",
+            "reason",
+            "retry_after",
+            "destination",
+            "items",
+            "present_on_check",
+            "outcome",
+        ):
             if hasattr(record, key):
                 entry[key] = getattr(record, key)
         return json.dumps(entry)

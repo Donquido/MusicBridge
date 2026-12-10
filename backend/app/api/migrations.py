@@ -18,6 +18,7 @@ from app.database.models import (
     PlaylistItem,
     Track,
 )
+from app.logging_config import logger
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
 from app.services.import_plan import (
@@ -147,7 +148,16 @@ def create_migration(choice: SourceSelection, request: Request) -> dict[str, obj
         )
         session.add(migration)
         session.flush()
-        return _snapshot(session, migration)
+        result = _snapshot(session, migration)
+    logger.info(
+        "migration_created",
+        extra={
+            "migration_id": result["id"],
+            "phase": result["phase"],
+            "status": result["status"],
+        },
+    )
+    return result
 
 
 @router.get("/{migration_id}")
@@ -303,6 +313,14 @@ def confirm_import(
             saved.plan, saved.preview_token, status=migration.status, confirmed=True
         )
     if queued:
+        logger.info(
+            "migration_status_changed",
+            extra={
+                "migration_id": migration_id,
+                "phase": "IMPORTING",
+                "status": "IMPORTING",
+            },
+        )
         worker.wake()
     return result
 

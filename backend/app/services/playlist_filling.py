@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession
 from app.database.models import ImportItem, Migration, Playlist
+from app.logging_config import logger
 from app.providers.spotify import (
     PLAYLIST_ADD_LIMIT,
     PLAYLIST_ID_PATTERN,
@@ -221,6 +222,16 @@ def _save_batch_result(
             row.error_message = None
         session.get_one(Playlist, target.id).fill_snapshot_id = snapshot
         session.get_one(Migration, migration_id).rate_limit_retried = False
+    logger.info(
+        "import_batch_processed",
+        extra={
+            "migration_id": migration_id,
+            "phase": "IMPORTING",
+            "destination": "private_playlist",
+            "items": len(batch),
+            "outcome": result,
+        },
+    )
 
 
 def _deliver_batch(

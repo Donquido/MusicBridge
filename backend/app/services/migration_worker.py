@@ -101,11 +101,14 @@ class MigrationWorker:
             return
         with self.write() as session:
             recover_playlist_creations(session)
-            session.execute(
+            resumable = session.scalars(
                 update(Migration)
                 .where(Migration.status.in_(RUNNING))
                 .values(status="PAUSED")
+                .returning(Migration)
             )
+            for migration in resumable:
+                self._log_status(migration)
         self.available = True
         self._thread.start()
 
@@ -120,6 +123,17 @@ class MigrationWorker:
         with self._write_lock, Session(self.engine) as session, session.begin():
             yield session
 
+    @staticmethod
+    def _log_status(migration: Migration) -> None:
+        logger.info(
+            "migration_status_changed",
+            extra={
+                "migration_id": migration.id,
+                "phase": migration.phase,
+                "status": migration.status,
+            },
+        )
+
     def command(self, migration_id: int, action: Action) -> None:
         if not self.available:
             raise ApiError(503, "migration_schema_unavailable")
@@ -128,7 +142,11 @@ class MigrationWorker:
                 migration = session.get(Migration, migration_id)
                 if migration is None:
                     raise ApiError(404, "migration_not_found")
+                previous = migration.status
                 self._transition(session, migration, action)
+                session.flush()
+                if migration.status != previous:
+                    self._log_status(migration)
         except IntegrityError:
             raise ApiError(409, "migration_already_active") from None
         self.wake()
@@ -239,6 +257,7 @@ class MigrationWorker:
                 migration.status = migration.phase
                 migration.error_message = None
                 migration.resume_at = None
+                self._log_status(migration)
             if migration.status not in RUNNING:
                 return None, None
             session.flush()
@@ -372,6 +391,7 @@ class MigrationWorker:
                 migration.error_message = None
                 if new == "COMPLETED":
                     migration.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                self._log_status(migration)
 
     def _fail(
         self, migration_id: int, code: str, retry_after: int | None = None
@@ -400,5 +420,11 @@ class MigrationWorker:
             )
         logger.warning(
             "migration_interrupted",
-            extra={"migration_id": migration_id, "reason": code},
+            extra={
+                "migration_id": migration_id,
+                "phase": migration.phase,
+                "status": migration.status,
+                "reason": code,
+                "retry_after": retry_after,
+            },
         )

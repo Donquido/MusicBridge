@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession
 from app.database.models import WAITING_PLAYLIST_RESOLUTION, Migration, Playlist
+from app.logging_config import logger
 from app.providers.spotify import (
     ReauthorizationRequired,
     SpotifyError,
@@ -111,6 +112,15 @@ def _wait_for_resolution(migration: Migration, playlist: Playlist, error: str) -
     if migration.status in ("IMPORTING", "PAUSED"):
         migration.status = WAITING_PLAYLIST_RESOLUTION
         migration.error_message = UNKNOWN_OUTCOME
+        logger.warning(
+            "migration_interrupted",
+            extra={
+                "migration_id": migration.id,
+                "phase": migration.phase,
+                "status": migration.status,
+                "reason": error,
+            },
+        )
 
 
 def _begin_creation(
