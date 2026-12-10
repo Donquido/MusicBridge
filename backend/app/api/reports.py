@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session
 from app.api.errors import ApiError
 from app.database.models import ACTIVE_MIGRATION_STATES, Migration
 from app.services.import_report import ImportReport, Outcome, build_report, iso_utc
-from app.services.local_data import delete_migration_history, erase_connection_data
+from app.services.local_data import (
+    connection_data_scope,
+    delete_migration_history,
+    erase_connection_data,
+)
 
 router = APIRouter(prefix="/api", tags=["reports"])
 NO_STORE = {"Cache-Control": "no-store"}
@@ -114,6 +118,19 @@ def export_report(
 def remove_history(migration_id: int, request: Request) -> Response:
     delete_migration_history(request, migration_id)
     return Response(status_code=204)
+
+
+@router.get("/data")
+def local_data_scope(
+    request: Request,
+    connection_id: Annotated[int | None, Query(gt=0)] = None,
+) -> JSONResponse:
+    if not request.app.state.migration_worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with Session(request.app.state.database_engine) as session:
+        return JSONResponse(
+            connection_data_scope(session, connection_id), headers=NO_STORE
+        )
 
 
 @router.delete("/data", status_code=204)

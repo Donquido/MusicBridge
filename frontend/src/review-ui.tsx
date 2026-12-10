@@ -1,8 +1,5 @@
-import { X } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
 import spotifyBlack from "./assets/spotify-black.svg";
 import spotifyWhite from "./assets/spotify-white.svg";
-import { Button } from "./components/ui/button";
 import type { Candidate, SourceTrack } from "./review-api";
 
 export const matchLabels: Record<string, string> = {
@@ -182,50 +179,5 @@ export function TrackDetails({ track }: { track: SourceTrack | Candidate }) {
         )}
       </div>
     </div>
-  );
-}
-
-export function ReviewDialog({
-  children,
-  title,
-  busy,
-  onClose,
-}: {
-  children: ReactNode;
-  title: string;
-  busy: boolean;
-  onClose: () => void;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-  return (
-    <dialog
-      className="review-dialog"
-      ref={ref}
-      aria-labelledby="review-dialog-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-    >
-      <div className="review-dialog-heading">
-        <h2 id="review-dialog-title">{title}</h2>
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Закрыть"
-          disabled={busy}
-          onClick={onClose}
-        >
-          <X aria-hidden />
-        </Button>
-      </div>
-      {children}
-    </dialog>
   );
 }

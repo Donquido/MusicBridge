@@ -6,6 +6,21 @@ export function reviewHref(id: number) {
   return `${migrationHref(id)}/review`;
 }
 
+export function reportHref(id: number) {
+  return `${migrationHref(id)}/report`;
+}
+
+const reportStates = new Set([
+  "COMPLETED",
+  "COMPLETED_WITH_ERRORS",
+  "FAILED",
+  "CANCELLED",
+]);
+
+export function hasMigrationReport(status: string) {
+  return reportStates.has(status);
+}
+
 const statusLabels: Record<string, string> = {
   CREATED: "Черновик",
   FETCHING: "Чтение коллекций",

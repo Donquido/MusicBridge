@@ -1079,3 +1079,60 @@ fieldset {
     border-radius: 4px;
   }
 }
+
+.account-names li,
+.local-data-card,
+.result-destinations li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.account-names li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.local-data-card {
+  flex-direction: row;
+}
+.local-data-card + .success,
+#accounts + .success {
+  margin-top: 10px;
+}
+.compact-dialog {
+  width: min(520px, calc(100vw - 28px));
+}
+.result-status.success {
+  background: var(--green-bg);
+  color: var(--green-fg);
+}
+.result-status.error {
+  background: var(--red-bg);
+  color: var(--danger);
+}
+.result-status.neutral {
+  background: var(--soft);
+}
+.result-destinations {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.result-destinations li {
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.result-destinations li + li {
+  border-top: 1px solid var(--border);
+}
+.result-destinations a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-weight: 650;
+}
+.result-destinations svg {
+  flex: none;
+}

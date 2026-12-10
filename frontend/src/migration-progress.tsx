@@ -11,7 +11,12 @@ import {
 } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
-import { MigrationStatus, reviewHref } from "./migration-status";
+import {
+  hasMigrationReport,
+  MigrationStatus,
+  reportHref,
+  reviewHref,
+} from "./migration-status";
 
 const running = new Set(["FETCHING", "MATCHING", "IMPORTING"]);
 const waiting = new Set(["WAITING_RATE_LIMIT", "WAITING_QUOTA"]);
@@ -176,6 +181,13 @@ export function ProgressScreen({
             <div className="progress-actions">
               <Button asChild>
                 <a href={reviewHref(id)}>Проверить совпадения</a>
+              </Button>
+            </div>
+          )}
+          {hasMigrationReport(progress.status) && (
+            <div className="progress-actions">
+              <Button asChild>
+                <a href={reportHref(id)}>Открыть итоги</a>
               </Button>
             </div>
           )}

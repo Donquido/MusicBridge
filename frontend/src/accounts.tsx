@@ -96,10 +96,14 @@ function AccountCard({
   accounts,
   provider,
   onConnect,
+  onDisconnect,
+  loading,
 }: {
   accounts: Connection[];
   provider: Provider;
   onConnect: () => void;
+  onDisconnect: (account: Connection) => void;
+  loading: boolean;
 }) {
   const [showToken, setShowToken] = useState(false);
   const platform = platforms[provider];
@@ -123,7 +127,18 @@ function AccountCard({
       {connected && (
         <ul className="account-names">
           {accounts.map((account) => (
-            <li key={account.id}>{describeConnection(account)}</li>
+            <li key={account.id}>
+              <span>{describeConnection(account)}</span>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={loading}
+                aria-label={`Отключить ${describeConnection(account)}`}
+                onClick={() => onDisconnect(account)}
+              >
+                Отключить
+              </Button>
+            </li>
           ))}
         </ul>
       )}
@@ -162,11 +177,13 @@ export function Accounts({
   loading,
   failure,
   onConnect,
+  onDisconnect,
 }: {
   connections: Connection[] | null;
   loading: boolean;
   failure: string;
   onConnect: () => void;
+  onDisconnect: (account: Connection) => void;
 }) {
   return (
     <section className="section" id="accounts" aria-labelledby="accounts-title">
@@ -189,6 +206,8 @@ export function Accounts({
                 (connection) => connection.provider === provider,
               )}
               onConnect={onConnect}
+              onDisconnect={onDisconnect}
+              loading={loading || Boolean(failure)}
             />
           ))}
         </div>

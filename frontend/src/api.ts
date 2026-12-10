@@ -123,7 +123,10 @@ export class ApiRequestError extends Error {
   }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestResponse(
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
   const response = await fetch(path, { ...init, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -135,7 +138,11 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
       body?.updated_match_ids,
     );
   }
-  return response.json();
+  return response;
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await requestResponse(path, init)).json();
 }
 
 export function post<T>(path: string, body?: unknown) {

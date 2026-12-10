@@ -3,10 +3,10 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Notice } from "./accounts";
 import { asMessage, errorMessage } from "./api";
 import { Button } from "./components/ui/button";
+import { Dialog } from "./components/ui/dialog";
 import { reviewApi, type Candidate, type MatchDetail } from "./review-api";
 import {
   matchLabels,
-  ReviewDialog,
   reviewReasons,
   scoreLabel,
   SpotifyBrand,
@@ -197,7 +197,7 @@ export function MatchReviewDialog({
   }
 
   return (
-    <ReviewDialog title="Проверка трека" busy={busy} onClose={onClose}>
+    <Dialog title="Проверка трека" busy={busy} onClose={onClose}>
       {!current && !error && (
         <p role="status" className="muted">
           Загружаем трек…
@@ -353,6 +353,6 @@ export function MatchReviewDialog({
           {feedback}
         </p>
       )}
-    </ReviewDialog>
+    </Dialog>
   );
 }

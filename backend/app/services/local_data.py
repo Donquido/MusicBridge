@@ -2,7 +2,7 @@ from contextlib import ExitStack
 from itertools import batched
 
 from fastapi import Request
-from sqlalchemy import delete, or_, select, union, update
+from sqlalchemy import Select, delete, func, or_, select, union, update
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -16,6 +16,37 @@ from app.database.models import (
     Track,
 )
 from app.providers import spotify, yandex
+
+
+def _migration_ids(connection_id: int | None) -> Select[tuple[int]]:
+    ids = select(Migration.id)
+    if connection_id is not None:
+        ids = ids.where(
+            or_(
+                Migration.source_connection_id == connection_id,
+                Migration.target_connection_id == connection_id,
+            )
+        )
+    return ids
+
+
+def connection_data_scope(
+    session: Session, connection_id: int | None
+) -> dict[str, int]:
+    if connection_id is not None and session.get(Connection, connection_id) is None:
+        raise ApiError(404, "connection_not_found")
+    connections = (
+        1
+        if connection_id is not None
+        else session.scalar(select(func.count()).select_from(Connection)) or 0
+    )
+    migrations = (
+        session.scalar(
+            select(func.count()).select_from(_migration_ids(connection_id).subquery())
+        )
+        or 0
+    )
+    return {"connections": connections, "migrations": migrations}
 
 
 def _cancel_migrations(session: Session, ids: set[int]) -> None:
@@ -95,7 +126,6 @@ def erase_connection_data(request: Request, connection_id: int | None = None) ->
                     )
                 )
                 wait_for_yandex = True
-                ids = set(session.scalars(select(Migration.id)))
                 session.execute(update(Connection).values(encrypted_credentials=b""))
             else:
                 account = session.get(Connection, connection_id)
@@ -105,17 +135,8 @@ def erase_connection_data(request: Request, connection_id: int | None = None) ->
                     [connection_id] if account.provider == spotify.PROVIDER else []
                 )
                 wait_for_yandex = account.provider == yandex.PROVIDER
-                ids = set(
-                    session.scalars(
-                        select(Migration.id).where(
-                            or_(
-                                Migration.source_connection_id == connection_id,
-                                Migration.target_connection_id == connection_id,
-                            )
-                        )
-                    )
-                )
                 account.encrypted_credentials = b""
+            ids = set(session.scalars(_migration_ids(connection_id)))
             _cancel_migrations(session, ids)
         if spotify_ids or connection_id is None:
             state.spotify_authorization.clear()

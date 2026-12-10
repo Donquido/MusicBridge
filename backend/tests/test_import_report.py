@@ -522,3 +522,29 @@ def test_import_progress_keeps_pending_positions_after_cancellation(
     assert (cancelled["processed"], cancelled["total"]) == (17, 21)
     assert api.get(REPORT).json()["counts"]["pending"] == 0
     upstream.assert_not_called()
+
+
+def test_cleanup_scope_counts_linked_history_without_changing_stored_data(
+    api: TestClient, upstream: Mock
+) -> None:
+    scope = api.get("/api/data")
+    assert scope.status_code == 200 and scope.headers["cache-control"] == "no-store"
+    assert scope.json() == {"connections": 4, "migrations": 2}
+    for connection_id in (1, 2):
+        linked = api.get("/api/data", params={"connection_id": connection_id})
+        assert linked.json() == {"connections": 1, "migrations": 1}
+    missing = api.get("/api/data", params={"connection_id": 999})
+    assert missing.status_code == 404
+    assert missing.json() == {"error": {"code": "connection_not_found"}}
+    assert api.get("/api/data", params={"connection_id": 0}).status_code == 422
+    assert api.get(REPORT).status_code == 200
+    assert len(api.get("/api/connections").json()) == 4
+
+    assert api.delete("/api/connections/2").status_code == 204
+    assert api.get("/api/data").json() == {"connections": 3, "migrations": 1}
+    assert api.get("/api/data", params={"connection_id": 1}).json() == {
+        "connections": 1,
+        "migrations": 0,
+    }
+    assert api.get("/api/data", params={"connection_id": 2}).status_code == 404
+    upstream.assert_not_called()

@@ -18,6 +18,7 @@ import { Accounts, Notice } from "./accounts";
 import {
   api,
   asMessage,
+  describeConnection,
   errorMessage,
   type Connection,
   type History,
@@ -25,9 +26,16 @@ import {
 } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
-import { migrationHref, MigrationStatus } from "./migration-status";
+import { CleanupDialog, LocalDataSection } from "./local-data";
+import {
+  hasMigrationReport,
+  migrationHref,
+  MigrationStatus,
+  reportHref,
+} from "./migration-status";
 import { ProgressScreen } from "./migration-progress";
 import { MigrationReview } from "./migration-review";
+import { MigrationResults } from "./migration-report";
 import { NewMigration } from "./new-migration";
 
 const pages = [
@@ -43,13 +51,19 @@ const dateFormat = new Intl.DateTimeFormat("ru-RU", {
   timeStyle: "short",
 });
 
-function readPage(): Page | { id: number; view: "progress" | "review" } {
+function readPage():
+  Page | { id: number; view: "progress" | "review" | "report" } {
   const page = window.location.hash.slice(1);
-  const migration = /^migration\/([1-9]\d*)(\/review)?$/.exec(page);
+  const migration = /^migration\/([1-9]\d*)(?:\/(review|report))?$/.exec(page);
   if (migration && Number.isSafeInteger(Number(migration[1]))) {
     return {
       id: Number(migration[1]),
-      view: migration[2] ? "review" : "progress",
+      view:
+        migration[2] === "report"
+          ? "report"
+          : migration[2] === "review"
+            ? "review"
+            : "progress",
     };
   }
   return pages.find((item) => item.id === page)?.id ?? "overview";
@@ -159,7 +173,11 @@ function MigrationHistory({
                 <li key={migration.id}>
                   <a
                     className="history-row migration-link"
-                    href={migrationHref(migration.id)}
+                    href={
+                      hasMigrationReport(migration.status)
+                        ? reportHref(migration.id)
+                        : migrationHref(migration.id)
+                    }
                   >
                     <span className="list-icon">
                       <Clock3 size={18} aria-hidden />
@@ -219,6 +237,8 @@ export function App() {
   const [theme, setTheme] = useState(readTheme);
   const [callback] = useState(readCallback);
   const [connections, setConnections] = useState<Connection[] | null>(null);
+  const [disconnect, setDisconnect] = useState<Connection | null>(null);
+  const [accountMessage, setAccountMessage] = useState("");
   const [history, setHistory] = useState<History | null>(null);
   const [connectionError, setConnectionError] = useState("");
   const [historyError, setHistoryError] = useState("");
@@ -293,9 +313,9 @@ export function App() {
   }
 
   const pageTitle = migration
-    ? migration.view === "review"
-      ? "Проверка"
-      : "Прогресс"
+    ? { review: "Проверка", report: "Итоги", progress: "Прогресс" }[
+        migration.view
+      ]
     : pages.find((item) => item.id === page)?.title;
   const themeLabel =
     theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
@@ -389,8 +409,34 @@ export function App() {
               connections={connections}
               loading={loadingConnections}
               failure={connectionError}
-              onConnect={refresh}
+              onConnect={() => {
+                setAccountMessage("");
+                refresh();
+              }}
+              onDisconnect={(account) => {
+                setAccountMessage("");
+                setDisconnect(account);
+              }}
             />
+            {accountMessage && (
+              <p className="success" role="status">
+                {accountMessage}
+              </p>
+            )}
+            {disconnect && (
+              <CleanupDialog
+                target={{ kind: "account", account: disconnect }}
+                onClose={() => setDisconnect(null)}
+                onDone={() => {
+                  setAccountMessage(
+                    `Аккаунт «${describeConnection(disconnect)}» отключён.`,
+                  );
+                  setDisconnect(null);
+                  setOffset(0);
+                  refresh();
+                }}
+              />
+            )}
             {!historyError && (
               <ActiveMigration
                 migration={history?.active ?? null}
@@ -398,6 +444,13 @@ export function App() {
               />
             )}
             {historyView}
+            <LocalDataSection
+              onCleared={() => {
+                setAccountMessage("");
+                setOffset(0);
+                refresh();
+              }}
+            />
           </>
         )}
         {migration?.view === "progress" && (
@@ -412,6 +465,18 @@ export function App() {
             key={migration.id}
             id={migration.id}
             revision={revision}
+          />
+        )}
+        {migration?.view === "report" && (
+          <MigrationResults
+            key={migration.id}
+            id={migration.id}
+            revision={revision}
+            onRemoved={() => {
+              setOffset(0);
+              refresh();
+              window.location.hash = "history";
+            }}
           />
         )}
         {page === "history" && (

@@ -3,9 +3,10 @@ import { useEffect, useState } from "react";
 import { Notice } from "./accounts";
 import { api, asMessage, describeConnection, type Connection } from "./api";
 import { Button } from "./components/ui/button";
+import { Dialog } from "./components/ui/dialog";
 import { migrationHref } from "./migration-status";
 import { reviewApi, type ImportPreview } from "./review-api";
-import { matchLabels, ReviewDialog } from "./review-ui";
+import { matchLabels } from "./review-ui";
 
 const blockers: Record<string, string> = {
   review_required: "Проверь спорные совпадения или пропусти их.",
@@ -74,7 +75,7 @@ export function ImportPreviewDialog({
   }
 
   return (
-    <ReviewDialog title="Сводка импорта" busy={submitting} onClose={onClose}>
+    <Dialog title="Сводка импорта" busy={submitting} onClose={onClose}>
       {confirmationError && <Notice message={confirmationError} />}
       {!preview && !failure && (
         <p role="status" className="muted">
@@ -206,6 +207,6 @@ export function ImportPreviewDialog({
           )}
         </>
       )}
-    </ReviewDialog>
+    </Dialog>
   );
 }
