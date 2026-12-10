@@ -1,8 +1,35 @@
 # MusicBridge
 
-Локальное приложение для переноса коллекций из Яндекс Музыки в Spotify. Сейчас доступны базовый API и стартовая страница.
+Локальное приложение для переноса лайков и плейлистов из Яндекс Музыки в Spotify.
 
-## Backend
+## Запуск в Docker
+
+Из корня проекта скопируйте пример конфигурации.
+
+```sh
+cp -n .env.example .env
+```
+
+Перед подключением аккаунтов один раз сгенерируйте ключ шифрования и сохраните выведенное значение в `ENCRYPTION_KEY` в `.env`. Для генерации через Docker используйте команду ниже.
+
+```sh
+docker compose run --build --rm --no-deps musicbridge python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+Для Spotify укажите `SPOTIFY_CLIENT_ID` по [инструкции ниже](#spotify). Для проверки запуска можно оставить все поля Spotify и `ENCRYPTION_KEY` пустыми.
+
+```sh
+docker compose up -d --build
+docker compose ps
+```
+
+Откройте [MusicBridge](http://127.0.0.1:8080). На этом же адресе доступны [проверка работы](http://127.0.0.1:8080/health) и [OpenAPI](http://127.0.0.1:8080/docs). При смене `APP_PORT` используйте тот же порт для интерфейса и обратного вызова OAuth. Приложение доступно через локальный интерфейс `127.0.0.1`.
+
+Compose запускает один непривилегированный контейнер и применяет миграции Alembic перед стартом FastAPI. SQLite хранится в именованном томе `musicbridge-data` в файле `/data/musicbridge.db`. `docker compose down` останавливает сервис и сохраняет том. Сохраните прежний `ENCRYPTION_KEY` при обновлении или восстановлении, чтобы открыть зашифрованные подключения.
+
+Закрытие вкладки оставляет задачу работать. После перезапуска контейнера продолжите приостановленную задачу на экране прогресса. При ожидании Spotify учитывайте указанное время следующей попытки. При исчерпании квоты продолжите вручную, когда запросы снова станут доступны. [Паузы и восстановление](#фоновая-подготовка-миграции)
+
+## Backend без Docker
 
 Нужны uv и Python 3.13. Команды для запуска из корня проекта.
 
@@ -10,6 +37,7 @@
 cp -n .env.example .env
 cd backend
 uv sync --locked
+uv run --locked --env-file ../.env alembic upgrade head
 uv run --locked --env-file ../.env python -m app
 ```
 
@@ -17,7 +45,7 @@ uv run --locked --env-file ../.env python -m app
 
 ### Хранение данных
 
-Из `backend/` примените начальную схему к файловой SQLite.
+При запуске без Docker примените миграции файловой SQLite из `backend/`.
 
 ```sh
 uv run --locked --env-file ../.env alembic upgrade head
@@ -38,7 +66,9 @@ uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.
 
 ### Яндекс Музыка
 
-Примените миграцию и задайте `ENCRYPTION_KEY`, затем запустите backend. В [OpenAPI](http://127.0.0.1:8080/docs) откройте `POST /api/connections/yandex` и передайте полученный для своего аккаунта OAuth-токен Яндекс Музыки в поле `token`. Ответ содержит данные проверенного аккаунта и его локальный ID. Повторное подключение тем же аккаунтом заменяет сохранённый токен.
+На главной странице откройте подключение Яндекс Музыки и вставьте OAuth-токен своего аккаунта. Токен вводится в приложении и хранится в зашифрованном виде. [Инструкция по получению токена](https://ym.marshal.dev/token/)
+
+Для проверки через API задайте `ENCRYPTION_KEY` и примените миграции. В [OpenAPI](http://127.0.0.1:8080/docs) откройте `POST /api/connections/yandex` и передайте полученный для своего аккаунта OAuth-токен Яндекс Музыки в поле `token`. Ответ содержит данные проверенного аккаунта и его локальный ID. Повторное подключение тем же аккаунтом заменяет сохранённый токен.
 
 - `GET /api/connections` показывает активные подключения.
 - `GET /api/connections/{id}/collections` показывает пользовательские плейлисты и отдельный пункт «Мне нравится». Содержимое коллекций на этом этапе не загружается.
@@ -48,9 +78,16 @@ uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.
 
 ### Spotify
 
-Укажите `SPOTIFY_CLIENT_ID` в корневом `.env` и добавьте в настройки приложения Spotify точный redirect URI. Для порта 8080 по умолчанию это `http://127.0.0.1:8080/api/auth/spotify/callback`. При необходимости задайте другой URI через `SPOTIFY_REDIRECT_URI`. Нужны применённая миграция и действующий `ENCRYPTION_KEY`.
+Выберите один из двух сценариев.
 
-Откройте в браузере `http://127.0.0.1:8080/api/auth/spotify` и подтвердите четыре запрошенных разрешения. После callback браузер откроет список подключений.
+1. **Свой Client ID.** Войдите в Developer Dashboard с аккаунтом Spotify Premium, создайте персональное приложение Web API и укажите его Client ID в `SPOTIFY_CLIENT_ID` в корневом `.env`. [Developer Dashboard](https://developer.spotify.com/dashboard) · [Уровни доступа Web API](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
+2. **Client ID владельца.** Владелец с действующим Premium добавляет в **User Management** имя и точный email Spotify каждого друга и передаёт им Client ID. Каждый использует свой аккаунт Spotify. Для уровня Personal доступны владелец и до пяти приглашённых пользователей на приложение. Если после OAuth API возвращает `403`, проверьте email и запись в списке доступа. [User Management](https://developer.spotify.com/personal/documentation/web-api/concepts/user-management)
+
+Самостоятельная регистрация приложения другим разработчиком допустима для его установки. Использовать дополнительные Client ID для обхода API-квот запрещено. Приложения одного разработчика на уровне Personal используют общую квоту. [Квоты Personal](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) · [Условия Spotify для разработчиков](https://developer.spotify.com/terms)
+
+В настройках приложения Spotify зарегистрируйте Redirect URI `http://127.0.0.1:8080/api/auth/spotify/callback`. Если поменяли `APP_PORT`, зарегистрируйте адрес с вашим портом. Оставьте `SPOTIFY_REDIRECT_URI` пустым, чтобы MusicBridge сформировал этот адрес. При явной настройке `SPOTIFY_REDIRECT_URI` укажите тот же адрес. OAuth использует PKCE, поэтому Client Secret не требуется. [Redirect URIs](https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri) · [PKCE](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow)
+
+После изменения `.env` выполните `docker compose up -d` или перезапустите локальный backend. Откройте интерфейс по IP `127.0.0.1` и нажмите **Подключить Spotify**. Для проверки только через API можно открыть `http://127.0.0.1:8080/api/auth/spotify`.
 
 - `GET /api/connections/{id}/profile` читает профиль Spotify и при необходимости обновляет токены.
 - `DELETE /api/connections/{id}` удаляет локальное подключение, оба токена и историю миграций этого аккаунта.

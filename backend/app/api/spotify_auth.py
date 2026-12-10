@@ -41,10 +41,11 @@ from app.providers.spotify import (
 router = APIRouter(tags=["connections"])
 STATE_COOKIE = "musicbridge_spotify_state"
 STATE_TTL = 600
-DashboardReturn = Literal["dashboard", "preview"]
-DASHBOARD_ORIGINS = {
-    "dashboard": "http://127.0.0.1:5173",
-    "preview": "http://127.0.0.1:4173",
+DashboardReturn = Literal["dashboard", "preview", "app"]
+DASHBOARD_URLS = {
+    "dashboard": "http://127.0.0.1:5173/",
+    "preview": "http://127.0.0.1:4173/",
+    "app": "/",
 }
 
 
@@ -108,7 +109,7 @@ def start_spotify(
 ) -> RedirectResponse:
     if return_to is not None and request.app.state.spotify_client is None:
         return RedirectResponse(
-            f"{DASHBOARD_ORIGINS[return_to]}/?spotify_error=spotify_not_configured", 302
+            f"{DASHBOARD_URLS[return_to]}?spotify_error=spotify_not_configured", 302
         )
     client = _spotify(request)
     with request.app.state.account_lock:
@@ -136,7 +137,7 @@ def _spotify_return(
         query = urlencode(
             {"spotify_error": error} if error else {"spotify": "connected"}
         )
-        destination = f"{DASHBOARD_ORIGINS[pending.return_to]}/?{query}"
+        destination = f"{DASHBOARD_URLS[pending.return_to]}?{query}"
     response = RedirectResponse(destination, 303)
     response.delete_cookie(
         STATE_COOKIE,

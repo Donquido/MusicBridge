@@ -354,6 +354,11 @@ def test_disabling_spotify_leaves_other_routes_available(
         assert dashboard.headers["location"] == (
             "http://127.0.0.1:5173/?spotify_error=spotify_not_configured"
         )
+        embedded = disabled.get(
+            "/api/auth/spotify?return_to=app", follow_redirects=False
+        )
+        assert embedded.status_code == 302
+        assert embedded.headers["location"] == "/?spotify_error=spotify_not_configured"
     upstream.assert_not_called()
 
 
@@ -410,8 +415,15 @@ def test_profile_uses_timeout_and_retry_budget_from_environment(
     assert request.extensions["timeout"]["read"] == 7.5
 
 
+@pytest.mark.parametrize(
+    ("return_to", "location"),
+    [
+        ("dashboard", "http://127.0.0.1:5173/?spotify=connected"),
+        ("app", "/?spotify=connected"),
+    ],
+)
 def test_dashboard_return_is_bound_to_consumed_oauth_state(
-    api: TestClient, upstream: Mock
+    api: TestClient, upstream: Mock, return_to: str, location: str
 ) -> None:
     assert (
         api.get(
@@ -419,7 +431,9 @@ def test_dashboard_return_is_bound_to_consumed_oauth_state(
         ).status_code
         == 422
     )
-    started = api.get("/api/auth/spotify?return_to=dashboard", follow_redirects=False)
+    started = api.get(
+        "/api/auth/spotify", params={"return_to": return_to}, follow_redirects=False
+    )
     state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
     upstream.side_effect = [token_response(), profile_response()]
     result = api.get(
@@ -428,7 +442,7 @@ def test_dashboard_return_is_bound_to_consumed_oauth_state(
         follow_redirects=False,
     )
     assert result.status_code == 303
-    assert result.headers["location"] == "http://127.0.0.1:5173/?spotify=connected"
+    assert result.headers["location"] == location
     assert result.headers["cache-control"] == "no-store"
     assert api.get("/api/connections").json()[0]["provider"] == "spotify"
     assert upstream.call_count == 2

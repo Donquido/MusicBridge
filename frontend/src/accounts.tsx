@@ -20,7 +20,11 @@ export function Notice({ message }: { message: string }) {
 }
 
 function SpotifyLink({ connected }: { connected: boolean }) {
-  const returnTo = window.location.port === "4173" ? "preview" : "dashboard";
+  const returnTo = import.meta.env.DEV
+    ? "dashboard"
+    : window.location.port === "4173" && import.meta.env.MODE !== "embedded"
+      ? "preview"
+      : "app";
   const address = new URL(
     `/api/auth/spotify?return_to=${returnTo}`,
     window.location.href,

@@ -2,12 +2,14 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from threading import Lock
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.utils import is_body_allowed_for_status_code
 from starlette.exceptions import HTTPException
 
@@ -25,6 +27,8 @@ from app.database.engine import create_database_engine
 from app.logging_config import application_logging, logger
 from app.providers import spotify, yandex
 from app.services.migration_worker import MigrationWorker
+
+FRONTEND_DIR = Path(__file__).resolve().parents[1] / "static"
 
 
 def error_response(
@@ -157,6 +161,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/settings")
     def public_settings(request: Request) -> dict[str, int]:
         return {"app_port": request.app.state.settings.app_port}
+
+    index = FRONTEND_DIR / "index.html"
+    if index.is_file():
+        app.mount(
+            "/assets", StaticFiles(directory=FRONTEND_DIR / "assets"), name="assets"
+        )
+
+        @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        def frontend() -> FileResponse:
+            return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
     return app
 

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -80,3 +81,35 @@ def test_errors_and_logs_exclude_request_and_exception_data(
     ]
     assert [entry["status_code"] for entry in entries[1:-1]] == [404, 401, 422, 500]
     assert entries[-2]["level"] == "ERROR"
+
+
+def test_packaged_frontend_shares_origin_with_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("APP_PORT", "8080")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
+    frontend = tmp_path / "static"
+    monkeypatch.setattr("app.main.FRONTEND_DIR", frontend)
+    with TestClient(create_app()) as backend_only:
+        assert backend_only.get("/").status_code == 404
+
+    assets = frontend / "assets"
+    assets.mkdir(parents=True)
+    (assets / "app-123.js").write_text("console.log('musicbridge')", encoding="utf-8")
+    index = '<html><script src="/assets/app-123.js"></script></html>'
+    (frontend / "index.html").write_text(index, encoding="utf-8")
+
+    with TestClient(create_app()) as packaged:
+        response = packaged.get("/")
+        assert response.text == index
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.headers["cache-control"] == "no-cache"
+        head = packaged.head("/")
+        assert head.status_code == 200 and not head.content
+        assert packaged.get("/assets/app-123.js").text == "console.log('musicbridge')"
+        assert packaged.get("/assets/missing.js").status_code == 404
+        assert packaged.get("/health").json() == {"status": "ok"}
+        missing = packaged.get("/api/missing")
+        assert missing.status_code == 404 and missing.json() == {
+            "error": {"code": "http_error"}
+        }
