@@ -347,6 +347,13 @@ def test_disabling_spotify_leaves_other_routes_available(
         assert disabled.get("/api/auth/spotify").json() == {
             "error": {"code": "spotify_not_configured"}
         }
+        dashboard = disabled.get(
+            "/api/auth/spotify?return_to=dashboard", follow_redirects=False
+        )
+        assert dashboard.status_code == 302
+        assert dashboard.headers["location"] == (
+            "http://127.0.0.1:5173/?spotify_error=spotify_not_configured"
+        )
     upstream.assert_not_called()
 
 
@@ -401,3 +408,44 @@ def test_profile_uses_timeout_and_retry_budget_from_environment(
     upstream.assert_called_once()
     request = upstream.call_args.args[0]
     assert request.extensions["timeout"]["read"] == 7.5
+
+
+def test_dashboard_return_is_bound_to_consumed_oauth_state(
+    api: TestClient, upstream: Mock
+) -> None:
+    assert (
+        api.get(
+            "/api/auth/spotify?return_to=https://example.com", follow_redirects=False
+        ).status_code
+        == 422
+    )
+    started = api.get("/api/auth/spotify?return_to=dashboard", follow_redirects=False)
+    state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+    upstream.side_effect = [token_response(), profile_response()]
+    result = api.get(
+        CALLBACK,
+        params={"state": state, "code": CODE, "return_to": "https://example.com"},
+        follow_redirects=False,
+    )
+    assert result.status_code == 303
+    assert result.headers["location"] == "http://127.0.0.1:5173/?spotify=connected"
+    assert result.headers["cache-control"] == "no-store"
+    assert api.get("/api/connections").json()[0]["provider"] == "spotify"
+    assert upstream.call_count == 2
+
+
+def test_preview_oauth_denial_returns_a_safe_error_to_the_interface(
+    api: TestClient, upstream: Mock
+) -> None:
+    started = api.get("/api/auth/spotify?return_to=preview", follow_redirects=False)
+    state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+    result = api.get(
+        CALLBACK, params={"state": state, "error": CODE}, follow_redirects=False
+    )
+    assert result.status_code == 303
+    assert (
+        result.headers["location"]
+        == "http://127.0.0.1:4173/?spotify_error=spotify_authorization_denied"
+    )
+    assert CODE not in result.headers["location"]
+    upstream.assert_not_called()

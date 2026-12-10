@@ -44,6 +44,7 @@ class SourceSelection(BaseModel):
     source_connection_id: int = Field(gt=0)
     target_connection_id: int = Field(gt=0)
     include_likes: bool = False
+    copy_likes_to_playlist: bool = False
     all_playlists: bool = False
     playlist_ids: list[Annotated[str, Field(pattern=r"^[0-9]+$")]] = Field(
         default_factory=list
@@ -51,6 +52,8 @@ class SourceSelection(BaseModel):
 
     @model_validator(mode="after")
     def validate_selection(self) -> Self:
+        if self.copy_likes_to_playlist and not self.include_likes:
+            raise ValueError("Select liked tracks before requesting a playlist copy")
         if self.all_playlists and self.playlist_ids:
             raise ValueError("Choose all playlists or specify playlist IDs")
         if not (self.include_likes or self.all_playlists or self.playlist_ids):
@@ -187,7 +190,7 @@ def retry_migration(migration_id: int, request: Request) -> dict[str, object]:
 
 class ImportConfirmation(BaseModel):
     preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
-    copy_likes_to_playlist: bool = False
+    copy_likes_to_playlist: bool | None = None
 
 
 def _import_migration(session: Session, migration_id: int) -> Migration:
@@ -197,9 +200,17 @@ def _import_migration(session: Session, migration_id: int) -> Migration:
     return migration
 
 
+def _copy_likes(migration: Migration, requested: bool | None) -> bool:
+    return (
+        requested
+        if requested is not None
+        else bool(migration.options.get("copy_likes_to_playlist", False))
+    )
+
+
 @router.get("/{migration_id}/preview")
 def preview_import(
-    migration_id: int, request: Request, copy_likes_to_playlist: bool = False
+    migration_id: int, request: Request, copy_likes_to_playlist: bool | None = None
 ) -> dict[str, object]:
     if not request.app.state.migration_worker.available:
         raise ApiError(503, "migration_schema_unavailable")
@@ -213,7 +224,9 @@ def preview_import(
         if migration.status != "AWAITING_REVIEW":
             raise ApiError(409, "migration_invalid_transition")
         plan, connected = build_import_plan(
-            session, migration, copy_likes_to_playlist=copy_likes_to_playlist
+            session,
+            migration,
+            copy_likes_to_playlist=_copy_likes(migration, copy_likes_to_playlist),
         )
         return summarize_import(
             plan,
@@ -229,16 +242,20 @@ def _confirm_plan(
 ) -> ConfirmedImport:
     if migration.confirmed_import is not None and migration.status != "CANCELLED":
         saved = ConfirmedImport.model_validate(migration.confirmed_import)
-        if (
-            confirmation.preview_token != saved.preview_token
-            or confirmation.copy_likes_to_playlist != saved.plan.copy_likes_to_playlist
+        if confirmation.preview_token != saved.preview_token or (
+            confirmation.copy_likes_to_playlist is not None
+            and confirmation.copy_likes_to_playlist != saved.plan.copy_likes_to_playlist
         ):
             raise ApiError(409, "import_already_confirmed")
         return saved
     if migration.status != "AWAITING_REVIEW":
         raise ApiError(409, "migration_invalid_transition")
     plan, connected = build_import_plan(
-        session, migration, copy_likes_to_playlist=confirmation.copy_likes_to_playlist
+        session,
+        migration,
+        copy_likes_to_playlist=_copy_likes(
+            migration, confirmation.copy_likes_to_playlist
+        ),
     )
     token = preview_token(plan)
     if token != confirmation.preview_token:

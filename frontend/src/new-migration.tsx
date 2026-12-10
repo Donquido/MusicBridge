@@ -1,0 +1,342 @@
+import { ArrowRight, Heart, ListMusic, LockKeyhole, Plus } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  api,
+  asMessage,
+  describeConnection,
+  type Collection,
+  type Connection,
+} from "./api";
+import { Notice } from "./accounts";
+import { Button } from "./components/ui/button";
+import { Card } from "./components/ui/card";
+
+export function NewMigration({
+  connections,
+  onStarted,
+}: {
+  connections: Connection[];
+  onStarted: () => void;
+}) {
+  const sources = connections.filter((item) => item.provider === "yandex");
+  const targets = connections.filter((item) => item.provider === "spotify");
+  const [sourceChoice, selectSource] = useState<number>();
+  const [targetChoice, selectTarget] = useState<number>();
+  const source = sources.find((item) => item.id === sourceChoice) ?? sources[0];
+  const target = targets.find((item) => item.id === targetChoice) ?? targets[0];
+  const [catalog, setCatalog] = useState<{
+    id: number;
+    items: Collection[];
+  } | null>(null);
+  const [catalogFailure, setCatalogFailure] = useState("");
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const [includeLikes, setLikes] = useState(false);
+  const [likeCopy, setLikeCopy] = useState(false);
+  const [allPlaylists, setAll] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [draftId, setDraft] = useState<number>();
+  const [failure, setFailure] = useState("");
+
+  const canLoadCollections = Boolean(source && target);
+
+  useEffect(() => {
+    if (!source || !canLoadCollections) return;
+    const controller = new AbortController();
+    const id = source.id;
+    api.collections(id, controller.signal).then(
+      (items) => setCatalog({ id, items }),
+      (error: unknown) => {
+        if (!controller.signal.aborted) setCatalogFailure(asMessage(error));
+      },
+    );
+    return () => controller.abort();
+  }, [source, canLoadCollections, catalogAttempt]);
+
+  if (!source || !target) {
+    return (
+      <Card className="empty-card">
+        <LinkIllustration />
+        <h2>Подключи оба аккаунта</h2>
+        <p className="muted">
+          Яндекс Музыка нужен как источник, Spotify как назначение.
+        </p>
+        <Button asChild>
+          <a href="#overview">
+            К подключениям
+            <ArrowRight aria-hidden />
+          </a>
+        </Button>
+      </Card>
+    );
+  }
+
+  const items = catalog?.id === source.id ? catalog.items : null;
+  const likes = items?.find((item) => item.kind === "liked_tracks");
+  const playlists = items?.filter((item) => item.kind === "playlist") ?? [];
+  const selected = allPlaylists
+    ? playlists
+    : playlists.filter((item) => selectedIds.includes(item.id));
+  const moveLikes = Boolean(likes && includeLikes);
+  const hasSelection = moveLikes || selected.length > 0;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!source || !target || busy || (!draftId && !hasSelection)) return;
+    setFailure("");
+    setBusy(true);
+    try {
+      let id = draftId;
+      if (!id) {
+        const migration = await api.create({
+          source_connection_id: source.id,
+          target_connection_id: target.id,
+          include_likes: moveLikes,
+          copy_likes_to_playlist: moveLikes && likeCopy,
+          all_playlists: allPlaylists && selected.length > 0,
+          playlist_ids: allPlaylists
+            ? []
+            : selected.map((playlist) => playlist.id),
+        });
+        id = migration.id;
+        setDraft(id);
+      }
+      await api.start(id);
+      onStarted();
+    } catch (error) {
+      setFailure(asMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function changeSource(id: number) {
+    selectSource(id);
+    setCatalog(null);
+    setCatalogFailure("");
+    setLikes(false);
+    setLikeCopy(false);
+    setAll(false);
+    setSelectedIds([]);
+  }
+
+  return (
+    <form className="migration-grid" onSubmit={submit}>
+      <div className="form-column">
+        <Card className="form-card">
+          <h2>Направление</h2>
+          <div className="direction-select">
+            <label htmlFor="source">
+              Яндекс Музыка
+              <select
+                id="source"
+                disabled={busy || Boolean(draftId)}
+                value={source.id}
+                onChange={(e) => changeSource(Number(e.target.value))}
+              >
+                {sources.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {describeConnection(item)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <ArrowRight size={20} aria-hidden />
+            <label htmlFor="target">
+              Spotify
+              <select
+                id="target"
+                disabled={busy || Boolean(draftId)}
+                value={target.id}
+                onChange={(e) => selectTarget(Number(e.target.value))}
+              >
+                {targets.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {describeConnection(item)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </Card>
+        <Card className="form-card">
+          <h2>Коллекции</h2>
+          {catalogFailure && (
+            <div className="stack">
+              <Notice message={catalogFailure} />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setCatalogFailure("");
+                  setCatalogAttempt((attempt) => attempt + 1);
+                }}
+              >
+                Загрузить ещё раз
+              </Button>
+            </div>
+          )}
+          {!items && !catalogFailure && (
+            <p role="status" className="muted">
+              Загружаем коллекции…
+            </p>
+          )}
+          {items && (
+            <fieldset disabled={busy || Boolean(draftId)}>
+              {likes && (
+                <div className="likes-block">
+                  <label className="choice">
+                    <input
+                      type="checkbox"
+                      checked={includeLikes}
+                      onChange={(event) => {
+                        setLikes(event.target.checked);
+                        if (!event.target.checked) setLikeCopy(false);
+                      }}
+                    />
+                    <Heart size={17} aria-hidden />
+                    <span>{likes.title}</span>
+                  </label>
+                  {moveLikes && (
+                    <label className="choice secondary-choice">
+                      <input
+                        type="checkbox"
+                        checked={likeCopy}
+                        onChange={(event) => setLikeCopy(event.target.checked)}
+                      />
+                      <span>
+                        Дополнительно создать приватный плейлист с лайками
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+              {playlists.length ? (
+                <>
+                  <fieldset className="mode">
+                    <legend>Плейлисты</legend>
+                    <label>
+                      <input
+                        type="radio"
+                        name="playlist-mode"
+                        checked={!allPlaylists}
+                        onChange={() => setAll(false)}
+                      />
+                      Выбрать вручную
+                    </label>
+                    <label>
+                      <input
+                        type="radio"
+                        name="playlist-mode"
+                        checked={allPlaylists}
+                        onChange={() => setAll(true)}
+                      />
+                      Все плейлисты
+                    </label>
+                  </fieldset>
+                  <div className="playlist-list">
+                    {playlists.map((playlist) => (
+                      <label
+                        className="choice playlist-option"
+                        key={playlist.id}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={allPlaylists}
+                          checked={
+                            allPlaylists || selectedIds.includes(playlist.id)
+                          }
+                          onChange={(event) =>
+                            setSelectedIds((ids) =>
+                              event.target.checked
+                                ? [...ids, playlist.id]
+                                : ids.filter((id) => id !== playlist.id),
+                            )
+                          }
+                        />
+                        <ListMusic size={17} aria-hidden />
+                        <span>{playlist.title}</span>
+                        {playlist.track_count != null && (
+                          <small aria-label={`Треков: ${playlist.track_count}`}>
+                            {playlist.track_count}
+                          </small>
+                        )}
+                      </label>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="muted small">
+                  Пользовательских плейлистов пока нет.
+                </p>
+              )}
+            </fieldset>
+          )}
+        </Card>
+      </div>
+      <Card className="form-card selection-preview">
+        <h2>Перед запуском</h2>
+        {moveLikes && (
+          <div className="planned">
+            <Heart size={18} aria-hidden />
+            <div>
+              <strong>{likes?.title}</strong>
+              <p className="muted small">
+                В Liked Songs{likeCopy ? " и приватный плейлист" : ""}
+              </p>
+            </div>
+          </div>
+        )}
+        {selected.length > 0 && (
+          <div className="planned">
+            <ListMusic size={18} aria-hidden />
+            <div>
+              <strong>Плейлистов: {selected.length}</strong>
+              <p className="muted small">Новые приватные плейлисты Spotify</p>
+              <ul>
+                {selected.map((item) => (
+                  <li key={item.id}>
+                    {item.title}
+                    {item.track_count != null && (
+                      <small> · {item.track_count}</small>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+        {!hasSelection && (
+          <p className="muted">
+            Выбери лайки или плейлисты, чтобы увидеть состав переноса.
+          </p>
+        )}
+        {draftId && failure && (
+          <p className="muted small">Черновик №{draftId} сохранён.</p>
+        )}
+        {failure && <Notice message={failure} />}
+        <Button type="submit" disabled={busy || (!hasSelection && !draftId)}>
+          {busy
+            ? "Запускаем…"
+            : draftId
+              ? "Повторить запуск"
+              : "Запустить поиск"}
+          <ArrowRight aria-hidden />
+        </Button>
+        <p className="footnote">
+          <LockKeyhole size={15} aria-hidden /> Поиск читает каталоги. Запись в
+          Spotify требует отдельного подтверждения.
+        </p>
+      </Card>
+    </form>
+  );
+}
+
+function LinkIllustration() {
+  return (
+    <span className="empty-icon">
+      <Plus size={24} aria-hidden />
+    </span>
+  );
+}

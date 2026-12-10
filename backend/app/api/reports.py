@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request, Response
@@ -6,12 +7,23 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
-from app.database.models import Migration
+from app.database.models import ACTIVE_MIGRATION_STATES, Migration
 from app.services.import_report import ImportReport, Outcome, build_report, iso_utc
 from app.services.local_data import delete_migration_history, erase_connection_data
 
 router = APIRouter(prefix="/api", tags=["reports"])
 NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _history_entry(
+    migration_id: int, status: str, created: datetime, completed: datetime | None
+) -> dict[str, object]:
+    return {
+        "id": migration_id,
+        "status": status,
+        "created_at": iso_utc(created),
+        "completed_at": iso_utc(completed),
+    }
 
 
 @router.get("/migrations")
@@ -22,31 +34,22 @@ def migration_history(
 ) -> JSONResponse:
     with Session(request.app.state.database_engine) as session:
         total = session.scalar(select(func.count()).select_from(Migration))
-        items = session.execute(
-            select(
-                Migration.id,
-                Migration.status,
-                Migration.created_at,
-                Migration.completed_at,
-            )
-            .order_by(Migration.id.desc())
-            .offset(offset)
-            .limit(limit)
+        entries = select(
+            Migration.id, Migration.status, Migration.created_at, Migration.completed_at
         )
+        items = session.execute(
+            entries.order_by(Migration.id.desc()).offset(offset).limit(limit)
+        )
+        active = session.execute(
+            entries.where(Migration.status.in_(ACTIVE_MIGRATION_STATES))
+        ).one_or_none()
         return JSONResponse(
             {
                 "total": total,
                 "offset": offset,
                 "limit": limit,
-                "items": [
-                    {
-                        "id": migration_id,
-                        "status": status,
-                        "created_at": iso_utc(created),
-                        "completed_at": iso_utc(completed),
-                    }
-                    for migration_id, status, created, completed in items
-                ],
+                "active": _history_entry(*active) if active else None,
+                "items": [_history_entry(*entry) for entry in items],
             },
             headers=NO_STORE,
         )

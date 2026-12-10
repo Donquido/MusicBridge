@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 from time import monotonic, time
+from typing import Literal
+from urllib.parse import urlencode
 from weakref import WeakValueDictionary
 
 import httpx
@@ -39,6 +41,11 @@ from app.providers.spotify import (
 router = APIRouter(tags=["connections"])
 STATE_COOKIE = "musicbridge_spotify_state"
 STATE_TTL = 600
+DashboardReturn = Literal["dashboard", "preview"]
+DASHBOARD_ORIGINS = {
+    "dashboard": "http://127.0.0.1:5173",
+    "preview": "http://127.0.0.1:4173",
+}
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,7 @@ class PendingAuthorization:
     state: str = field(repr=False)
     verifier: str = field(repr=False)
     expires_at: float
+    return_to: DashboardReturn | None = None
 
 
 class SpotifyAuthorization:
@@ -66,14 +74,14 @@ class SpotifyAuthorization:
         with self._state_lock:
             self._pending = None
 
-    def begin(self) -> PendingAuthorization:
+    def begin(self, return_to: DashboardReturn | None = None) -> PendingAuthorization:
         with self._state_lock:
             self._pending = PendingAuthorization(
-                token_urlsafe(32), token_urlsafe(64), monotonic() + STATE_TTL
+                token_urlsafe(32), token_urlsafe(64), monotonic() + STATE_TTL, return_to
             )
             return self._pending
 
-    def consume(self, state: str, cookie: str) -> str:
+    def consume(self, state: str, cookie: str) -> PendingAuthorization:
         with self._state_lock:
             pending = self._pending
             if (
@@ -84,7 +92,7 @@ class SpotifyAuthorization:
             ):
                 raise ApiError(400, "spotify_invalid_state")
             self._pending = None
-            return pending.verifier
+            return pending
 
 
 def _spotify(request: Request) -> SpotifyClient:
@@ -95,10 +103,16 @@ def _spotify(request: Request) -> SpotifyClient:
 
 
 @router.get("/api/auth/spotify", status_code=302, response_class=RedirectResponse)
-def start_spotify(request: Request) -> RedirectResponse:
+def start_spotify(
+    request: Request, return_to: DashboardReturn | None = None
+) -> RedirectResponse:
+    if return_to is not None and request.app.state.spotify_client is None:
+        return RedirectResponse(
+            f"{DASHBOARD_ORIGINS[return_to]}/?spotify_error=spotify_not_configured", 302
+        )
     client = _spotify(request)
     with request.app.state.account_lock:
-        pending = request.app.state.spotify_authorization.begin()
+        pending = request.app.state.spotify_authorization.begin(return_to)
     response = RedirectResponse(
         client.authorization_url(pending.state, pending.verifier), 302
     )
@@ -114,38 +128,16 @@ def start_spotify(request: Request) -> RedirectResponse:
     return response
 
 
-@router.get(CALLBACK_PATH, status_code=303, response_class=RedirectResponse)
-def spotify_callback(request: Request) -> RedirectResponse:
-    client = _spotify(request)
-    authorization = request.app.state.spotify_authorization
-    states = request.query_params.getlist("state")
-    if len(states) != 1:
-        raise ApiError(400, "spotify_invalid_state")
-    with request.app.state.account_lock:
-        verifier = authorization.consume(
-            states[0], request.cookies.get(STATE_COOKIE, "")
+def _spotify_return(
+    pending: PendingAuthorization, client: SpotifyClient, error: str | None = None
+) -> RedirectResponse:
+    destination = "/api/connections"
+    if pending.return_to is not None:
+        query = urlencode(
+            {"spotify_error": error} if error else {"spotify": "connected"}
         )
-        if "error" in request.query_params:
-            raise ApiError(400, "spotify_authorization_denied")
-        codes = request.query_params.getlist("code")
-        if len(codes) != 1 or not codes[0]:
-            raise ApiError(400, "spotify_missing_code")
-
-        tokens = client.exchange_code(codes[0], verifier)
-        account = client.profile(tokens.access_token)
-        try:
-            with Session(request.app.state.database_engine) as session, session.begin():
-                save_connection(
-                    session,
-                    provider=PROVIDER,
-                    external_user_id=account.account_id,
-                    credentials=tokens.model_dump_json().encode(),
-                    display_name=account.display_name,
-                )
-        except IntegrityError:
-            raise ApiError(409, "connection_conflict") from None
-
-    response = RedirectResponse("/api/connections", 303)
+        destination = f"{DASHBOARD_ORIGINS[pending.return_to]}/?{query}"
+    response = RedirectResponse(destination, 303)
     response.delete_cookie(
         STATE_COOKIE,
         path=CALLBACK_PATH,
@@ -154,6 +146,55 @@ def spotify_callback(request: Request) -> RedirectResponse:
         samesite="lax",
     )
     return response
+
+
+def _complete_spotify_authorization(
+    request: Request, client: SpotifyClient, verifier: str
+) -> None:
+    if "error" in request.query_params:
+        raise ApiError(400, "spotify_authorization_denied")
+    codes = request.query_params.getlist("code")
+    if len(codes) != 1 or not codes[0]:
+        raise ApiError(400, "spotify_missing_code")
+
+    tokens = client.exchange_code(codes[0], verifier)
+    account = client.profile(tokens.access_token)
+    try:
+        with Session(request.app.state.database_engine) as session, session.begin():
+            save_connection(
+                session,
+                provider=PROVIDER,
+                external_user_id=account.account_id,
+                credentials=tokens.model_dump_json().encode(),
+                display_name=account.display_name,
+            )
+    except IntegrityError:
+        raise ApiError(409, "connection_conflict") from None
+
+
+@router.get(CALLBACK_PATH, status_code=303, response_class=RedirectResponse)
+def spotify_callback(request: Request) -> RedirectResponse:
+    client = _spotify(request)
+    authorization = request.app.state.spotify_authorization
+    states = request.query_params.getlist("state")
+    if len(states) != 1:
+        raise ApiError(400, "spotify_invalid_state")
+    with request.app.state.account_lock:
+        pending = authorization.consume(
+            states[0], request.cookies.get(STATE_COOKIE, "")
+        )
+        try:
+            _complete_spotify_authorization(request, client, pending.verifier)
+        except (ApiError, SpotifyError, CredentialError) as exc:
+            if pending.return_to is None:
+                raise
+            code = (
+                "credentials_unavailable"
+                if isinstance(exc, CredentialError)
+                else exc.code
+            )
+            return _spotify_return(pending, client, code)
+    return _spotify_return(pending, client)
 
 
 def _load_tokens(connection: Connection) -> Tokens:

@@ -491,3 +491,14 @@ def test_disconnecting_one_account_does_not_wait_for_an_unrelated_search(
     wait_for_migration(api, 2, "AWAITING_REVIEW")
     assert api.get(REPORT).status_code == 404
     assert upstream.call_args.args[0].method == "GET"
+
+
+def test_active_migration_is_included_independently_of_history_page(
+    api: TestClient,
+) -> None:
+    with api.app.state.migration_worker.write() as session:
+        session.get_one(Migration, 1).status = "PAUSED"
+    history = api.get("/api/migrations", params={"limit": 1}).json()
+    assert history["items"][0]["id"] == 2
+    assert history["active"]["id"] == 1
+    assert history["active"]["status"] == "PAUSED"

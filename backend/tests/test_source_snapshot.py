@@ -432,3 +432,17 @@ def test_restart_during_read_reuses_manifest_and_saved_positions(
         assert [item["track"]["source_id"] for item in last] == ["100", "1", "101"]
     assert upstream.call_count == 4
     assert upstream.call_args.kwargs["data"]["track-ids"] == ["101"]
+
+
+def test_creation_accepts_a_liked_playlist_copy_only_with_likes(
+    api: TestClient, upstream: Mock
+) -> None:
+    choice = {**SELECTION, "copy_likes_to_playlist": True}
+    assert (
+        api.post("/api/migrations", json={**choice, "playlist_ids": ["7"]}).status_code
+        == 422
+    )
+    result = api.post("/api/migrations", json={**choice, "include_likes": True})
+    assert result.status_code == 201
+    assert result.json()["options"]["copy_likes_to_playlist"] is True
+    upstream.assert_not_called()

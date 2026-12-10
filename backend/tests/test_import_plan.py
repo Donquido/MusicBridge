@@ -427,3 +427,19 @@ def test_replacing_a_candidate_invalidates_preview_even_when_counts_are_unchange
         stored_plan(api)["plan"]["collections"][0]["positions"][2]["target_track_id"]
         == "C" * 22
     )
+
+
+def test_saved_liked_copy_is_used_by_default_in_preview_and_confirmation(
+    api: TestClient,
+) -> None:
+    with api.app.state.migration_worker.write() as session:
+        migration = session.get_one(Migration, 1)
+        migration.options = {**migration.options, "copy_likes_to_playlist": True}
+    resolve_review(api, "select")
+    standard = api.get(PREVIEW).json()
+    assert standard["copy_likes_to_playlist"] is True
+    assert len(standard["collections"][0]["destinations"]) == 2
+    overridden = api.get(PREVIEW, params={"copy_likes_to_playlist": False}).json()
+    assert overridden["preview_token"] != standard["preview_token"]
+    result = api.post(IMPORT, json={"preview_token": standard["preview_token"]})
+    assert result.status_code == 200 and result.json()["copy_likes_to_playlist"] is True
