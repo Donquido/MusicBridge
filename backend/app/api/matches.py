@@ -107,7 +107,10 @@ def _detail(match: Match, track: Track) -> dict[str, object]:
     return {
         **match_summary(match),
         "migration_id": match.migration_id,
-        "track": track_summary(track),
+        "track": {
+            **track_summary(track),
+            "versions": sorted(source_track(track).normalized.versions),
+        },
     }
 
 

@@ -94,6 +94,15 @@ const errors: Record<string, string> = {
   spotify_playlist_content_conflict:
     "Содержимое плейлиста изменилось. Импорт приостановлен.",
   yandex_incomplete_collection: "Яндекс Музыка вернула неполную коллекцию.",
+  match_not_found: "Результат сопоставления больше недоступен.",
+  match_candidate_not_found: "Кандидат больше недоступен. Обнови список.",
+  migration_review_unavailable: "Решения можно менять на этапе проверки.",
+  spotify_track_reference_required: "Вставь ссылку или URI трека Spotify.",
+  spotify_track_unavailable: "Этот трек недоступен в Spotify.",
+  import_preview_changed:
+    "План изменился. Проверь обновлённую сводку перед подтверждением.",
+  import_already_confirmed: "Миграция уже подтверждена.",
+  import_plan_blocked: "В сводке есть причины, мешающие импорту.",
   validation_error: "Проверь введённые данные.",
 };
 
@@ -107,21 +116,29 @@ export class ApiRequestError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly code?: string,
+    public readonly updatedMatchIds?: number[],
   ) {
     super(message);
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new ApiRequestError(response.status, errorMessage(body?.error?.code));
+    const code = body?.error?.code;
+    throw new ApiRequestError(
+      response.status,
+      errorMessage(code),
+      code,
+      body?.updated_match_ids,
+    );
   }
   return response.json();
 }
 
-function post<T>(path: string, body?: unknown) {
+export function post<T>(path: string, body?: unknown) {
   return request<T>(path, {
     method: "POST",
     ...(body === undefined

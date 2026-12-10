@@ -800,3 +800,282 @@ fieldset {
     transition: none;
   }
 }
+
+.review-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+.review-page-heading,
+.review-dialog-heading,
+.review-candidates-heading,
+.review-spotify-column,
+.review-pagination,
+.review-bulk,
+.review-candidate-actions,
+.review-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.review-page-heading,
+.review-dialog-heading,
+.review-candidates-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.review-page-heading h1 {
+  min-width: 0;
+}
+.review-link {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.review-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.review-filters label,
+.review-forms label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 13px;
+  font-weight: 650;
+}
+.review-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.review-inline input,
+.review-filters select {
+  min-width: 0;
+  width: 100%;
+  height: 36px;
+  padding-inline: 8px;
+}
+.review-bulk,
+.review-dialog-actions {
+  flex-wrap: wrap;
+}
+.review-table-wrap {
+  min-width: 0;
+  width: 100%;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.review-table {
+  width: 100%;
+  min-width: 650px;
+  text-align: left;
+  border-collapse: collapse;
+  table-layout: auto;
+}
+.review-table th,
+.review-table td {
+  padding: 10px;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--border);
+}
+.review-table th {
+  font-size: 13px;
+  background: var(--soft);
+}
+.review-table td {
+  overflow-wrap: anywhere;
+}
+.review-table td > .muted {
+  display: block;
+}
+.review-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.review-table input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--ring);
+}
+.review-pagination {
+  justify-content: flex-end;
+}
+.spotify-brand {
+  display: inline-flex;
+  flex: none;
+  padding: 6px;
+}
+.spotify-brand img {
+  width: 76px;
+  height: auto;
+}
+.spotify-brand .spotify-logo-dark,
+[data-theme="dark"] .spotify-brand .spotify-logo-light {
+  display: none;
+}
+[data-theme="dark"] .spotify-brand .spotify-logo-dark {
+  display: block;
+}
+.review-dialog {
+  box-sizing: border-box;
+  width: min(940px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
+  margin: auto;
+  padding: clamp(14px, 3vw, 24px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  color: var(--foreground);
+  overflow: auto;
+}
+.review-dialog[open] {
+  display: grid;
+  gap: 16px;
+}
+.review-dialog::backdrop {
+  background: rgb(8 19 13 / 68%);
+}
+.review-dialog-heading {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 9px;
+}
+.review-dialog-heading h2 {
+  font-size: clamp(21px, 4vw, 28px);
+}
+.review-comparison,
+.review-forms {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: 14px;
+}
+.review-forms {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.review-comparison h3,
+.review-candidates-heading {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+}
+.review-source,
+.review-candidate {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+.review-candidate.is-selected {
+  border-color: var(--ring);
+}
+.review-source > p,
+.review-candidate-actions,
+.review-explanation,
+.review-reasons {
+  margin-top: 10px;
+}
+.review-candidate-actions {
+  flex-wrap: wrap;
+}
+.review-track {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.review-track > div {
+  min-width: 0;
+}
+.review-track h4 {
+  font-size: 16px;
+  font-weight: 700;
+}
+.review-cover {
+  flex: none;
+  width: 68px;
+  height: 68px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.review-track dl,
+.review-explanation dl {
+  margin-block: 8px;
+  font-size: 13px;
+}
+.review-track dl div,
+.review-explanation dl div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+.review-track dt,
+.review-explanation dt {
+  color: var(--muted);
+}
+.review-track dd,
+.review-explanation dd {
+  margin: 0;
+}
+.review-candidates,
+.import-destinations {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.review-explanation {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  font-size: 13px;
+}
+.review-explanation summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.review-explanation ul,
+.review-reasons,
+.review-blockers {
+  list-style: disc;
+  padding-left: 18px;
+}
+.import-destinations > li,
+.import-excluded {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+.import-destinations ul,
+.import-excluded ul {
+  margin-top: 6px;
+}
+.import-destinations ul li,
+.import-excluded ul li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 4px;
+}
+.review-blockers {
+  padding: 9px 16px 9px 28px;
+  border-radius: 8px;
+  background: var(--red-bg);
+  color: var(--danger);
+}
+
+@media (max-width: 760px) {
+  .review-filters,
+  .review-comparison,
+  .review-forms {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .review-cover {
+    border-radius: 4px;
+  }
+}

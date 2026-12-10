@@ -1,0 +1,480 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { ImportPreview, MatchDetail, Candidate } from "../src/review-api";
+
+const target = "A".repeat(22);
+const linked = "Z".repeat(22);
+const baseCandidate: Candidate = {
+  id: target,
+  name: "Концертная запись",
+  artists: ["Ёлка"],
+  album: "Концертный альбом",
+  duration_ms: 187_000,
+  versions: ["live"],
+  url: `https://open.spotify.com/track/${target}`,
+  cover_url: "https://i.scdn.co/image/test",
+  score: 88,
+  is_playable: true,
+  reasons: ["duration_conflict"],
+  criteria: [{ name: "duration", score: 35, effective_weight: 15 }],
+};
+const first: MatchDetail = {
+  id: 101,
+  migration_id: 9,
+  track: {
+    id: 1,
+    source_id: "1",
+    title: "Спорный трек",
+    artists: ["Ёлка"],
+    album: "Первый альбом",
+    duration_ms: 180_000,
+    version: "Live 2012",
+    source_url: "https://music.yandex.ru/track/1",
+    cover_url: "https://avatars.yandex.net/test",
+  },
+  status: "REVIEW_REQUIRED",
+  confidence: 88,
+  target_track_id: null,
+  candidates: [
+    baseCandidate,
+    ...["B", "C", "D", "E", "F"].map((char) => ({
+      ...baseCandidate,
+      id: char.repeat(22),
+      name: `Вариант ${char}`,
+      url: null,
+      is_playable: char !== "B",
+    })),
+  ],
+  reasons: ["ambiguous_candidates"],
+  manually_selected: false,
+  error: null,
+};
+const second: MatchDetail = {
+  ...first,
+  id: 102,
+  track: {
+    ...first.track,
+    id: 2,
+    source_id: "2",
+    title: "Трек без совпадения",
+    artists: ["Другой артист"],
+    source_url: undefined,
+    cover_url: undefined,
+  },
+  confidence: null,
+  candidates: [],
+  status: "NOT_FOUND",
+};
+const resolved: MatchDetail = {
+  ...first,
+  id: 103,
+  track: {
+    ...first.track,
+    id: 3,
+    source_id: "3",
+    title: "Готовый трек",
+    artists: ["Другой артист"],
+  },
+  status: "MATCHED",
+  target_track_id: target,
+  confidence: 99,
+};
+const reviewUrl = "/#migration/9/review";
+const tokens = { stale: "a".repeat(64), fresh: "b".repeat(64) };
+
+async function mockReview(page: Page, padded = false) {
+  const rows = new Map<number, MatchDetail>(
+    [first, second, resolved].map((row) => [row.id, structuredClone(row)]),
+  );
+  if (padded) {
+    for (let id = 4; id < 30; id += 1) {
+      rows.set(100 + id, {
+        ...second,
+        id: 100 + id,
+        track: {
+          ...second.track,
+          id,
+          source_id: String(id),
+          title: `Позиция ${id}`,
+          artists: ["Каталог"],
+        },
+      });
+    }
+  }
+  let phase = "AWAITING_REVIEW";
+  let stale = true;
+  let partialSearch = false;
+  const calls: {
+    method: string;
+    path: string;
+    body: unknown;
+    params: URLSearchParams;
+  }[] = [];
+  function preview(): ImportPreview {
+    const blocked = [...rows.values()].some(
+      (row) => row.status === "REVIEW_REQUIRED",
+    );
+    return {
+      target_connection_id: 2,
+      preview_token: stale ? tokens.stale : tokens.fresh,
+      confirmed: phase === "IMPORTING",
+      can_confirm: !blocked && phase !== "IMPORTING",
+      blockers: blocked ? ["review_required"] : [],
+      total_positions: 8,
+      ready_positions: stale ? 3 : 4,
+      destination_items: stale ? 5 : 6,
+      excluded: blocked
+        ? { REVIEW_REQUIRED: 1, NOT_FOUND: 2 }
+        : { SKIPPED: 1, NOT_FOUND: 2 },
+      collections: [
+        {
+          playlist_id: 1,
+          name: "Мне нравится",
+          total_positions: 8,
+          ready_positions: stale ? 3 : 4,
+          destinations: [
+            { kind: "liked_songs", name: "Liked Songs", item_count: 2 },
+            {
+              kind: "private_playlist",
+              name: "Копия лайков",
+              item_count: stale ? 3 : 4,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  await page.route(
+    /https:\/\/(?:i\.scdn\.co|avatars\.yandex\.net)\//,
+    (route) =>
+      route.fulfill({
+        contentType: "image/png",
+        body: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2YAAAAASUVORK5CYII=",
+          "base64",
+        ),
+      }),
+  );
+  await page.route("**/api/**", async (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const method = route.request().method();
+    const body = route.request().postDataJSON() as unknown;
+    calls.push({ method, path: pathname, body, params: searchParams });
+    if (method === "GET" && pathname === "/api/connections") {
+      return route.fulfill({
+        json: [
+          {
+            id: 2,
+            provider: "spotify",
+            display_name: "Тестовый аккаунт",
+            external_user_id: "mock-spotify",
+          },
+        ],
+      });
+    }
+    if (method === "GET" && pathname === "/api/migrations/9/progress") {
+      return route.fulfill({
+        json: {
+          id: 9,
+          status: phase,
+          phase: phase === "IMPORTING" ? "IMPORTING" : "MATCHING",
+          total: 3,
+          processed: 3,
+          counts: {},
+          import_counts: null,
+          current_track: null,
+          error: null,
+          resume_at: null,
+        },
+      });
+    }
+    if (method === "GET" && pathname === "/api/migrations/9/tracks") {
+      const filter = searchParams.get("status");
+      const query = searchParams.get("q")?.toLocaleLowerCase("ru") ?? "";
+      const after = Number(searchParams.get("after_track_id"));
+      const offset = Number(searchParams.get("offset"));
+      const limit = Number(searchParams.get("limit"));
+      const order = searchParams.get("sort");
+      const filtered = [...rows.values()].filter(
+        (row) =>
+          row.track.id > after &&
+          (filter === "all" ||
+            (filter === "attention"
+              ? [
+                  "REVIEW_REQUIRED",
+                  "NOT_FOUND",
+                  "UNAVAILABLE",
+                  "ERROR",
+                ].includes(row.status)
+              : filter === row.status)) &&
+          `${row.track.title} ${row.track.artists.join(" ")}`
+            .toLocaleLowerCase("ru")
+            .includes(query),
+      );
+      if (order === "score_desc")
+        filtered.sort((a, b) => (b.confidence ?? -1) - (a.confidence ?? -1));
+      if (order === "score_asc")
+        filtered.sort((a, b) => (a.confidence ?? 101) - (b.confidence ?? 101));
+      return route.fulfill({
+        json: {
+          migration_status: phase,
+          limit,
+          offset,
+          total: filtered.length,
+          items: filtered
+            .slice(offset, offset + limit)
+            .map((match) => ({ track: match.track, match })),
+        },
+      });
+    }
+    if (pathname.startsWith("/api/matches/")) {
+      const match = rows.get(Number(pathname.split("/")[3]));
+      if (!match) throw new Error(`Unknown match ${pathname}`);
+      if (method === "GET") return route.fulfill({ json: match });
+      if (method === "PATCH") {
+        const decision = body as {
+          action: string;
+          candidate_id?: string;
+          spotify_track?: string;
+        };
+        if (decision.action === "skip") {
+          match.status = "SKIPPED";
+          match.target_track_id = null;
+        } else {
+          const candidate = decision.candidate_id ?? linked;
+          if (!match.candidates.some((entry) => entry.id === candidate)) {
+            match.candidates = [
+              {
+                ...baseCandidate,
+                id: candidate,
+                url: null,
+                name: "Трек по ссылке",
+              },
+            ];
+          }
+          match.status = "MATCHED";
+          match.target_track_id = candidate;
+        }
+        return route.fulfill({ json: match });
+      }
+      if (method === "POST" && pathname.endsWith("/search")) {
+        match.candidates = [
+          { ...baseCandidate, name: "Новый результат поиска" },
+        ];
+        return route.fulfill({ json: match });
+      }
+    }
+    if (
+      method === "POST" &&
+      pathname.startsWith("/api/migrations/9/matches/")
+    ) {
+      const ids = (body as { match_ids: number[] }).match_ids;
+      if (pathname.endsWith("/search")) {
+        partialSearch = true;
+        return route.fulfill({
+          status: 429,
+          json: {
+            updated_match_ids: [ids[0]],
+            failed_match_id: ids[1],
+            error: { code: "spotify_quota_exceeded" },
+          },
+        });
+      }
+      for (const id of ids) rows.get(id)!.status = "SKIPPED";
+      return route.fulfill({ json: { updated_match_ids: ids } });
+    }
+    if (pathname === "/api/migrations/9/preview" && method === "GET")
+      return route.fulfill({ json: preview() });
+    if (pathname === "/api/migrations/9/import" && method === "POST") {
+      if (stale) {
+        stale = false;
+        return route.fulfill({
+          status: 409,
+          json: { error: { code: "import_preview_changed" } },
+        });
+      }
+      if ((body as { preview_token: string }).preview_token !== tokens.fresh) {
+        throw new Error("Confirmation reused an outdated preview");
+      }
+      phase = "IMPORTING";
+      return route.fulfill({ json: preview() });
+    }
+    throw new Error(`Unexpected request ${method} ${pathname}`);
+  });
+  return { calls, partial: () => partialSearch };
+}
+
+test("opens review from progress and requests filtered, sorted and paginated rows", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page, true);
+  await page.goto("/#migration/9");
+  await page.getByRole("link", { name: "Проверить совпадения" }).click();
+  await expect(page).toHaveURL(/#migration\/9\/review$/);
+  await expect(
+    page.getByRole("heading", { name: "Проверка совпадений" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("table").getByRole("link", { name: "Спорный трек" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("table").getByRole("link", { name: "Готовый трек" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Следующая страница" }).click();
+  await expect(page.getByText("26–28 из 28")).toBeVisible();
+
+  await page.getByLabel("Статус").selectOption("all");
+  await page.getByLabel("Сортировка").selectOption("score_desc");
+  await expect(page.getByRole("row").nth(1)).toContainText("Готовый трек");
+  await page.getByLabel("Название или исполнитель").fill("ёлка");
+  await page.getByRole("button", { name: "Найти", exact: true }).click();
+  await expect(page.getByText("1–1 из 1")).toBeVisible();
+  await expect(page.getByRole("table").getByText("Ёлка").first()).toBeVisible();
+  expect(
+    calls.some(({ params }) => params.get("offset") === "25"),
+  ).toBeTruthy();
+  expect(
+    calls.some(
+      ({ params }) =>
+        params.get("q") === "ёлка" && params.get("sort") === "score_desc",
+    ),
+  ).toBeTruthy();
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    360,
+  );
+});
+
+test("reviews visible candidates, changes the query, selects a candidate and advances without the table", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  const dialog = page.getByRole("dialog", { name: "Проверка трека" });
+  await expect(dialog.getByText("Первый альбом")).toBeVisible();
+  await expect(dialog.getByText("Live 2012")).toBeVisible();
+  await expect(dialog.getByText("3:07").first()).toBeVisible();
+  await expect(dialog.getByText("Вариант F")).toHaveCount(0);
+  await expect(
+    dialog.getByRole("link", { name: "Открыть в Spotify" }).first(),
+  ).toHaveAttribute("href", baseCandidate.url!);
+  await expect(
+    dialog.getByRole("link", { name: "Открыть в Яндекс Музыке" }),
+  ).toHaveAttribute("href", first.track.source_url!);
+  const known = dialog
+    .locator(".review-candidate")
+    .filter({ hasText: "Концертная запись" });
+  await known.getByText("Почему такая оценка").click();
+  await expect(
+    known.getByText("Длительность сильно различается"),
+  ).toBeVisible();
+  await expect(
+    dialog
+      .locator(".review-candidate")
+      .filter({ hasText: "Вариант B" })
+      .getByRole("button", { name: "Выбрать" }),
+  ).toBeDisabled();
+  await dialog.getByLabel("Поисковый запрос").fill("другая версия live");
+  await dialog.getByRole("button", { name: "Найти", exact: true }).click();
+  await expect(dialog.getByText("Новый результат поиска")).toBeVisible();
+  await dialog.getByRole("button", { name: "Выбрать", exact: true }).click();
+  await expect(dialog.getByText("Кандидат выбран.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Следующий для проверки" }).click();
+  await expect(
+    dialog.getByRole("heading", { name: "Трек без совпадения" }),
+  ).toBeVisible();
+  await dialog
+    .getByLabel("Ссылка или URI Spotify")
+    .fill(`spotify:track:${linked}`);
+  await dialog.getByRole("button", { name: "Выбрать по ссылке" }).click();
+  await expect(dialog.getByText("Трек выбран.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Пропустить трек" }).click();
+  await expect(dialog.getByText("Трек пропущен.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await expect(
+    page.getByText("Треков, требующих внимания, нет."),
+  ).toBeVisible();
+  expect(
+    calls.find(({ path }) => path === "/api/matches/101/search")?.body,
+  ).toEqual({ query: "другая версия live" });
+  expect(
+    calls.some(({ params }) => params.get("after_track_id") === "1"),
+  ).toBeTruthy();
+  expect(calls.filter(({ path }) => path.endsWith("/import"))).toHaveLength(0);
+});
+
+test("keeps the unfinished selection on a partial bulk search and skips just those tracks", async ({
+  page,
+}) => {
+  const { calls, partial } = await mockReview(page);
+  await page.goto(reviewUrl);
+  await page.getByRole("checkbox", { name: "Выбрать все на странице" }).check();
+  await page.getByRole("button", { name: "Повторить поиск выбранных" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Квота Spotify исчерпана.",
+  );
+  await expect(page.getByText("Поиск завершён: 1 из 2.")).toBeVisible();
+  await expect(
+    page.getByRole("checkbox", { name: "Выбрать Трек без совпадения" }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Выбрать Спорный трек" }),
+  ).not.toBeChecked();
+  await page.getByRole("button", { name: "Пропустить выбранные" }).click();
+  await expect(page.getByText("Пропущено: 1.")).toBeVisible();
+  expect(partial()).toBeTruthy();
+  expect(
+    calls.find(({ path }) => path.endsWith("/matches/search"))?.body,
+  ).toEqual({ match_ids: [101, 102] });
+  expect(
+    calls.find(({ path }) => path.endsWith("/matches/skip"))?.body,
+  ).toEqual({ match_ids: [102] });
+});
+
+test("shows blockers and destination counts, and requires a new explicit confirmation for a changed plan", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page);
+  const writes = () => calls.filter(({ path }) => path.endsWith("/import"));
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Предпросмотр импорта" }).click();
+  const dialog = page.getByRole("dialog", { name: "Сводка импорта" });
+  const confirm = dialog.getByRole("button", {
+    name: "Подтвердить импорт в Spotify",
+  });
+  await expect(
+    dialog.getByText("Проверь спорные совпадения или пропусти их."),
+  ).toBeVisible();
+  await expect(confirm).toBeDisabled();
+  expect(writes()).toHaveLength(0);
+  await dialog.getByRole("button", { name: "Назад к проверке" }).click();
+  await page.getByRole("checkbox", { name: "Выбрать Спорный трек" }).check();
+  await page.getByRole("button", { name: "Пропустить выбранные" }).click();
+
+  await page.getByRole("button", { name: "Предпросмотр импорта" }).click();
+  await expect(
+    dialog.getByText("Приватный плейлист «Копия лайков»"),
+  ).toBeVisible();
+  await expect(dialog.getByText("Liked Songs", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/Тестовый аккаунт/)).toBeVisible();
+  await expect(confirm).toBeEnabled();
+  expect(writes()).toHaveLength(0);
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("План изменился.");
+  await expect(dialog.getByText("· готовы 4 из 8")).toBeVisible();
+  expect(writes().map(({ body }) => body)).toEqual([
+    { preview_token: tokens.stale },
+  ]);
+  await confirm.click();
+  await expect(dialog.getByText("Импорт подтверждён.")).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  expect(writes().map(({ body }) => body)).toEqual([
+    { preview_token: tokens.stale },
+    { preview_token: tokens.fresh },
+  ]);
+  await dialog.getByRole("link", { name: "К прогрессу" }).click();
+  await expect(page).toHaveURL(/#migration\/9$/);
+  await expect(
+    page.getByRole("heading", { name: "Миграция №9" }),
+  ).toBeVisible();
+});

@@ -493,6 +493,7 @@ def get_positions(
     q: Annotated[str | None, Query(max_length=250)] = None,
     status: TrackFilter | None = None,
     sort: TrackOrder = "source",
+    after_track_id: Annotated[int | None, Query(gt=0)] = None,
 ) -> dict[str, object]:
     with Session(request.app.state.database_engine) as session:
         condition = and_(Match.migration_id == migration_id, Match.track_id == Track.id)
@@ -510,8 +511,6 @@ def get_positions(
             source_order = PlaylistItem.position
             default_status = "all"
         else:
-            if session.get(Migration, migration_id) is None:
-                raise ApiError(404, "migration_not_found")
             snapshot_tracks = (
                 select(PlaylistItem.track_id)
                 .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
@@ -524,7 +523,12 @@ def get_positions(
             )
             source_order = Track.id
             default_status = "attention"
+        migration = session.get(Migration, migration_id)
+        if migration is None:
+            raise ApiError(404, "migration_not_found")
         rows = _filter_tracks(rows, status or default_status, q)
+        if after_track_id is not None:
+            rows = rows.where(Track.id > after_track_id)
         # Exclude candidate JSON and source metadata from the count query.
         total = session.scalar(
             select(func.count()).select_from(
@@ -556,4 +560,10 @@ def get_positions(
                     source_album_id=position.source_album_id,
                 )
             items.append(item)
-        return {"offset": offset, "limit": limit, "total": total, "items": items}
+        return {
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "migration_status": migration.status,
+            "items": items,
+        }

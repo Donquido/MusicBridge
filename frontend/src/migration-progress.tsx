@@ -11,7 +11,7 @@ import {
 } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
-import { MigrationStatus } from "./migration-status";
+import { MigrationStatus, reviewHref } from "./migration-status";
 
 const running = new Set(["FETCHING", "MATCHING", "IMPORTING"]);
 const waiting = new Set(["WAITING_RATE_LIMIT", "WAITING_QUOTA"]);
@@ -172,6 +172,13 @@ export function ProgressScreen({
       )}
       {progress && (
         <>
+          {progress.status === "AWAITING_REVIEW" && (
+            <div className="progress-actions">
+              <Button asChild>
+                <a href={reviewHref(id)}>Проверить совпадения</a>
+              </Button>
+            </div>
+          )}
           <ProgressDetails progress={progress} />
           <Card className="form-card">
             <h2>Управление задачей</h2>

@@ -1,0 +1,132 @@
+import { post, request } from "./api";
+
+export type MatchFilter =
+  | "attention"
+  | "all"
+  | "MATCHED"
+  | "REVIEW_REQUIRED"
+  | "NOT_FOUND"
+  | "UNAVAILABLE"
+  | "ERROR"
+  | "SKIPPED"
+  | "PENDING";
+export type MatchOrder = "source" | "score_asc" | "score_desc";
+
+interface TrackMetadata {
+  artists: string[];
+  album?: string | null;
+  duration_ms?: number | null;
+  cover_url?: string | null;
+  versions?: string[];
+}
+
+export interface SourceTrack extends TrackMetadata {
+  id: number;
+  source_id: string;
+  title: string;
+  source_url?: string;
+  version?: string | null;
+}
+
+export interface Candidate extends TrackMetadata {
+  id: string;
+  name: string;
+  url?: string | null;
+  score?: number | null;
+  is_playable?: boolean | null;
+  restriction?: string | null;
+  criteria?: { name: string; score: number | null; effective_weight: number }[];
+  reasons?: string[];
+}
+
+export interface Match {
+  id: number;
+  status: string;
+  target_track_id: string | null;
+  confidence: number | null;
+  candidates: Candidate[];
+  manually_selected: boolean;
+  error: string | null;
+  reasons: string[];
+}
+
+export interface MatchDetail extends Match {
+  migration_id: number;
+  track: SourceTrack;
+}
+
+export interface MatchPage {
+  offset: number;
+  limit: number;
+  total: number;
+  migration_status: string;
+  items: { track: SourceTrack; match: Match | null }[];
+}
+
+interface MatchQuery {
+  status: MatchFilter;
+  sort?: MatchOrder;
+  q?: string;
+  offset?: number;
+  limit: number;
+  after_track_id?: number;
+}
+
+export interface ImportPreview {
+  target_connection_id: number;
+  preview_token: string;
+  confirmed: boolean;
+  can_confirm: boolean;
+  blockers: string[];
+  total_positions: number;
+  ready_positions: number;
+  excluded: Record<string, number>;
+  destination_items: number;
+  collections: {
+    playlist_id: number;
+    name: string;
+    total_positions: number;
+    ready_positions: number;
+    destinations: {
+      kind: "liked_songs" | "private_playlist";
+      name: string;
+      item_count: number;
+    }[];
+  }[];
+}
+
+type Decision =
+  | { action: "skip" }
+  | { action: "select"; candidate_id: string }
+  | { action: "select"; spotify_track: string };
+
+export const reviewApi = {
+  tracks: (id: number, query: MatchQuery, signal?: AbortSignal) =>
+    request<MatchPage>(
+      `/api/migrations/${id}/tracks?${new URLSearchParams(Object.entries(query).map(([key, value]) => [key, String(value)]))}`,
+      { signal },
+    ),
+  match: (id: number, signal: AbortSignal) =>
+    request<MatchDetail>(`/api/matches/${id}`, { signal }),
+  decide: (id: number, decision: Decision) =>
+    request<MatchDetail>(`/api/matches/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(decision),
+    }),
+  search: (id: number, query: string) =>
+    post<MatchDetail>(`/api/matches/${id}/search`, query ? { query } : {}),
+  bulk: (id: number, action: "search" | "skip", matchIds: number[]) =>
+    post<{ updated_match_ids: number[] }>(
+      `/api/migrations/${id}/matches/${action}`,
+      {
+        match_ids: matchIds,
+      },
+    ),
+  preview: (id: number, signal: AbortSignal) =>
+    request<ImportPreview>(`/api/migrations/${id}/preview`, { signal }),
+  confirm: (id: number, token: string) =>
+    post<ImportPreview>(`/api/migrations/${id}/import`, {
+      preview_token: token,
+    }),
+};

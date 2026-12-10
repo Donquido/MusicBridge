@@ -1,0 +1,358 @@
+import { ArrowRight, Search } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { Notice } from "./accounts";
+import { asMessage, errorMessage } from "./api";
+import { Button } from "./components/ui/button";
+import { reviewApi, type Candidate, type MatchDetail } from "./review-api";
+import {
+  matchLabels,
+  ReviewDialog,
+  reviewReasons,
+  scoreLabel,
+  SpotifyBrand,
+  TrackDetails,
+} from "./review-ui";
+
+const criteriaLabels: Record<string, string> = {
+  title: "Название",
+  artists: "Исполнители",
+  duration: "Длительность",
+  album: "Альбом",
+  version: "Версия",
+};
+
+function CandidateCard({
+  candidate,
+  selected,
+  disabled,
+  editable,
+  onChoose,
+}: {
+  candidate: Candidate;
+  selected: boolean;
+  disabled: boolean;
+  editable: boolean;
+  onChoose: () => void;
+}) {
+  const available = candidate.is_playable !== false && !candidate.restriction;
+  return (
+    <li className={`review-candidate${selected ? " is-selected" : ""}`}>
+      <TrackDetails track={candidate} />
+      <div className="review-candidate-actions">
+        <strong>
+          {candidate.score == null
+            ? "Оценка —"
+            : `${scoreLabel(candidate.score)} / 100`}
+        </strong>
+        {selected ? (
+          <span className="small">Текущий выбор</span>
+        ) : (
+          editable && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled || !available}
+              onClick={onChoose}
+            >
+              Выбрать
+            </Button>
+          )
+        )}
+        {!available && <span className="small muted">Недоступен</span>}
+      </div>
+      {(Boolean(candidate.reasons?.length) ||
+        Boolean(candidate.criteria?.length)) && (
+        <details className="review-explanation">
+          <summary>Почему такая оценка</summary>
+          {candidate.reasons && candidate.reasons.length > 0 && (
+            <ul>
+              {candidate.reasons.map((reason) => (
+                <li key={reason}>{reviewReasons[reason] ?? reason}</li>
+              ))}
+            </ul>
+          )}
+          {candidate.criteria && candidate.criteria.length > 0 && (
+            <dl>
+              {candidate.criteria.map((criterion) => (
+                <div key={criterion.name}>
+                  <dt>{criteriaLabels[criterion.name] ?? criterion.name}</dt>
+                  <dd>
+                    {scoreLabel(criterion.score)} · вес{" "}
+                    {scoreLabel(criterion.effective_weight)}%
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </details>
+      )}
+    </li>
+  );
+}
+
+export function MatchReviewDialog({
+  migrationId,
+  initialMatchId,
+  editable,
+  onChanged,
+  onClose,
+}: {
+  migrationId: number;
+  initialMatchId: number;
+  editable: boolean;
+  onChanged: () => void;
+  onClose: () => void;
+}) {
+  const [matchId, setMatchId] = useState(initialMatchId);
+  const [detail, setDetail] = useState<MatchDetail | null>(null);
+  const [query, setQuery] = useState("");
+  const [reference, setReference] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [atEnd, setAtEnd] = useState(false);
+  const current = detail?.id === matchId ? detail : null;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    reviewApi.match(matchId, controller.signal).then(
+      (match) => {
+        if (controller.signal.aborted) return;
+        if (match.migration_id === migrationId) setDetail(match);
+        else setError(errorMessage("match_not_found"));
+      },
+      (failure: unknown) => {
+        if (!controller.signal.aborted) setError(asMessage(failure));
+      },
+    );
+    return () => controller.abort();
+  }, [matchId, migrationId, attempt]);
+
+  async function change(
+    operation: () => Promise<MatchDetail>,
+    message: string,
+  ) {
+    if (busy) return;
+    setError("");
+    setFeedback("");
+    setBusy(true);
+    try {
+      setDetail(await operation());
+      setFeedback(message);
+      onChanged();
+    } catch (failure) {
+      setError(asMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function next() {
+    if (!current || busy) return;
+    setError("");
+    setFeedback("");
+    setBusy(true);
+    try {
+      const result = await reviewApi.tracks(migrationId, {
+        status: "attention",
+        limit: 1,
+        after_track_id: current.track.id,
+      });
+      const nextId = result.items[0]?.match?.id;
+      if (nextId) {
+        setQuery("");
+        setReference("");
+        setMatchId(nextId);
+      } else {
+        setAtEnd(true);
+        setFeedback("Дальше по списку треков для проверки нет.");
+      }
+    } catch (failure) {
+      setError(asMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function search(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void change(
+      () => reviewApi.search(matchId, query.trim()),
+      "Поиск завершён.",
+    );
+  }
+
+  function chooseReference(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!reference.trim()) return;
+    void change(async () => {
+      const updated = await reviewApi.decide(matchId, {
+        action: "select",
+        spotify_track: reference.trim(),
+      });
+      setReference("");
+      return updated;
+    }, "Трек выбран.");
+  }
+
+  return (
+    <ReviewDialog title="Проверка трека" busy={busy} onClose={onClose}>
+      {!current && !error && (
+        <p role="status" className="muted">
+          Загружаем трек…
+        </p>
+      )}
+      {error && <Notice message={error} />}
+      {!current && error && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setError("");
+            setAttempt((value) => value + 1);
+          }}
+        >
+          Загрузить ещё раз
+        </Button>
+      )}
+      {current && (
+        <>
+          <div className="review-comparison">
+            <section aria-label="Оригинал">
+              <h3>Оригинал</h3>
+              <div className="review-source">
+                <TrackDetails track={current.track} />
+                <p className="small">
+                  <strong>
+                    {matchLabels[current.status] ?? current.status}
+                  </strong>
+                </p>
+                {current.reasons.length > 0 && (
+                  <ul className="review-reasons small muted">
+                    {current.reasons.map((reason) => (
+                      <li key={reason}>{reviewReasons[reason] ?? reason}</li>
+                    ))}
+                  </ul>
+                )}
+                {current.error && (
+                  <p className="small muted">{errorMessage(current.error)}</p>
+                )}
+              </div>
+            </section>
+            <section aria-label="Кандидаты Spotify">
+              <div className="review-candidates-heading">
+                <h3>Кандидаты</h3>
+                <SpotifyBrand />
+              </div>
+              {!current.candidates.length ? (
+                <p className="muted">Кандидатов пока нет.</p>
+              ) : (
+                <ul className="review-candidates">
+                  {current.candidates.slice(0, 5).map((candidate) => (
+                    <CandidateCard
+                      key={candidate.id}
+                      candidate={candidate}
+                      selected={current.target_track_id === candidate.id}
+                      disabled={busy}
+                      editable={editable}
+                      onChoose={() =>
+                        void change(
+                          () =>
+                            reviewApi.decide(matchId, {
+                              action: "select",
+                              candidate_id: candidate.id,
+                            }),
+                          "Кандидат выбран.",
+                        )
+                      }
+                    />
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+          {editable && (
+            <div className="review-forms">
+              <form onSubmit={search}>
+                <label htmlFor="candidate-query">Поисковый запрос</label>
+                <div className="review-inline">
+                  <input
+                    id="candidate-query"
+                    type="search"
+                    value={query}
+                    maxLength={512}
+                    onChange={(event) => setQuery(event.target.value)}
+                    placeholder="По умолчанию как в оригинале"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="submit"
+                    disabled={busy}
+                  >
+                    <Search aria-hidden />
+                    Найти
+                  </Button>
+                </div>
+              </form>
+              <form onSubmit={chooseReference}>
+                <label htmlFor="candidate-reference">
+                  Ссылка или URI Spotify
+                </label>
+                <div className="review-inline">
+                  <input
+                    id="candidate-reference"
+                    value={reference}
+                    maxLength={512}
+                    spellCheck={false}
+                    onChange={(event) => setReference(event.target.value)}
+                    placeholder="spotify:track:…"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="submit"
+                    disabled={busy || !reference.trim()}
+                  >
+                    Выбрать по ссылке
+                  </Button>
+                </div>
+              </form>
+            </div>
+          )}
+          <div className="review-dialog-actions">
+            {editable && current.status !== "SKIPPED" && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  void change(
+                    () => reviewApi.decide(matchId, { action: "skip" }),
+                    "Трек пропущен.",
+                  )
+                }
+              >
+                Пропустить трек
+              </Button>
+            )}
+            <Button disabled={busy || atEnd} onClick={() => void next()}>
+              Следующий для проверки
+              <ArrowRight aria-hidden />
+            </Button>
+          </div>
+        </>
+      )}
+      {busy && (
+        <p className="muted small" role="status">
+          Выполняем запрос…
+        </p>
+      )}
+      {feedback && (
+        <p className="muted small" role="status">
+          {feedback}
+        </p>
+      )}
+    </ReviewDialog>
+  );
+}

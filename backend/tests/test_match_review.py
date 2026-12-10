@@ -463,3 +463,20 @@ def test_invalid_catalog_object_does_not_replace_a_saved_choice(
     assert reply.status_code == 502
     assert reply.json() == {"error": {"code": "spotify_invalid_response"}}
     assert api.get(url).json() == before
+
+
+def test_review_advances_by_track_id_after_current_result_leaves_attention(
+    api: TestClient, upstream: Mock
+) -> None:
+    url = "/api/migrations/1/tracks"
+    detail = api.get("/api/matches/1").json()
+    assert detail["track"]["versions"] == ["live"]
+    first_track_id = detail["track"]["id"]
+    assert api.patch("/api/matches/1", json={"action": "skip"}).status_code == 200
+
+    next_page = api.get(url, params={"after_track_id": first_track_id, "limit": 1})
+    assert next_page.status_code == 200
+    assert next_page.json()["migration_status"] == "AWAITING_REVIEW"
+    assert listed_ids(next_page.json()) == [2]
+    assert listed_ids(api.get(url, params={"after_track_id": 3}).json()) == []
+    upstream.assert_not_called()

@@ -27,6 +27,7 @@ import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
 import { migrationHref, MigrationStatus } from "./migration-status";
 import { ProgressScreen } from "./migration-progress";
+import { MigrationReview } from "./migration-review";
 import { NewMigration } from "./new-migration";
 
 const pages = [
@@ -42,11 +43,14 @@ const dateFormat = new Intl.DateTimeFormat("ru-RU", {
   timeStyle: "short",
 });
 
-function readPage(): Page | number {
+function readPage(): Page | { id: number; view: "progress" | "review" } {
   const page = window.location.hash.slice(1);
-  const migration = /^migration\/([1-9]\d*)$/.exec(page);
+  const migration = /^migration\/([1-9]\d*)(\/review)?$/.exec(page);
   if (migration && Number.isSafeInteger(Number(migration[1]))) {
-    return Number(migration[1]);
+    return {
+      id: Number(migration[1]),
+      view: migration[2] ? "review" : "progress",
+    };
   }
   return pages.find((item) => item.id === page)?.id ?? "overview";
 }
@@ -210,8 +214,8 @@ function MigrationHistory({
 
 export function App() {
   const [page, setPage] = useState(readPage);
-  const migrationId = typeof page === "number" ? page : null;
-  const viewingProgress = migrationId !== null;
+  const migration = typeof page === "string" ? null : page;
+  const viewingMigration = migration !== null;
   const [theme, setTheme] = useState(readTheme);
   const [callback] = useState(readCallback);
   const [connections, setConnections] = useState<Connection[] | null>(null);
@@ -248,7 +252,7 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (viewingProgress) return;
+    if (viewingMigration) return;
     const controller = new AbortController();
     setLoadingConnections(true);
     setConnectionError("");
@@ -261,10 +265,10 @@ export function App() {
         if (!controller.signal.aborted) setLoadingConnections(false);
       });
     return () => controller.abort();
-  }, [revision, viewingProgress]);
+  }, [revision, viewingMigration]);
 
   useEffect(() => {
-    if (viewingProgress) return;
+    if (viewingMigration) return;
     const controller = new AbortController();
     setLoadingHistory(true);
     setHistoryError("");
@@ -277,7 +281,7 @@ export function App() {
         if (!controller.signal.aborted) setLoadingHistory(false);
       });
     return () => controller.abort();
-  }, [offset, revision, viewingProgress]);
+  }, [offset, revision, viewingMigration]);
 
   function refresh() {
     setRevision((value) => value + 1);
@@ -288,8 +292,10 @@ export function App() {
     window.location.hash = migrationHref(id);
   }
 
-  const pageTitle = viewingProgress
-    ? "Прогресс"
+  const pageTitle = migration
+    ? migration.view === "review"
+      ? "Проверка"
+      : "Прогресс"
     : pages.find((item) => item.id === page)?.title;
   const themeLabel =
     theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
@@ -336,7 +342,7 @@ export function App() {
               title="Обновить данные"
               onClick={refresh}
               disabled={
-                !viewingProgress && (loadingConnections || loadingHistory)
+                !viewingMigration && (loadingConnections || loadingHistory)
               }
             >
               <RefreshCw aria-hidden />
@@ -394,10 +400,17 @@ export function App() {
             {historyView}
           </>
         )}
-        {migrationId !== null && (
+        {migration?.view === "progress" && (
           <ProgressScreen
-            key={migrationId}
-            id={migrationId}
+            key={migration.id}
+            id={migration.id}
+            revision={revision}
+          />
+        )}
+        {migration?.view === "review" && (
+          <MigrationReview
+            key={migration.id}
+            id={migration.id}
             revision={revision}
           />
         )}

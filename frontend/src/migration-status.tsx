@@ -2,6 +2,10 @@ export function migrationHref(id: number) {
   return `#migration/${id}`;
 }
 
+export function reviewHref(id: number) {
+  return `${migrationHref(id)}/review`;
+}
+
 const statusLabels: Record<string, string> = {
   CREATED: "Черновик",
   FETCHING: "Чтение коллекций",
