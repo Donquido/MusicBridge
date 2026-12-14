@@ -136,7 +136,10 @@ def search_candidates(
                 seen_uris.add(uri)
                 tracks.setdefault(track.id, track)
         assessment = _assess(source, tracks, thresholds)
-        if assessment.status == MatchStatus.MATCHED:
+        if assessment.status == MatchStatus.MATCHED or (
+            assessment.status == MatchStatus.REVIEW_REQUIRED
+            and assessment.reasons == ("explicit_unknown",)
+        ):
             break
         if page.next and offset + _PAGE_SIZE <= _MAX_OFFSET:
             pages.append((query, offset + _PAGE_SIZE))

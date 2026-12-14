@@ -197,6 +197,82 @@ def test_isrc_stops_early_and_the_same_match_is_reused_after_restart(
     upstream.assert_called_once()
 
 
+def test_stops_search_if_only_the_explicit_flag_needs_review(
+    api: TestClient, upstream: Mock, wait_for_migration
+) -> None:
+    migration_id, playlists = snapshot(api, source_track(isrc=None, source_metadata={}))
+    upstream.side_effect = [
+        page(
+            wire(explicit=True, external_ids={}),
+            next_page="https://unused.invalid/",
+        )
+    ]
+
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+
+    assert state["counts"] == {"REVIEW_REQUIRED": 1}
+    (item,) = results(api, migration_id, playlists[0])
+    match = item["match"]
+    assert match["target_track_id"] is None
+    assert match["reasons"] == ["explicit_unknown"]
+    assert match["candidates"][0]["id"] == "target"
+    assert match["search_attempts"] == 1
+    upstream.assert_called_once()
+
+
+@pytest.mark.parametrize("budget", [2], indirect=True)
+@pytest.mark.parametrize(
+    ("source_metadata", "candidates", "reason"),
+    [
+        (
+            {},
+            [wire(explicit=True, external_ids={}, album={"name": "Other Album"})],
+            "below_auto_threshold",
+        ),
+        (
+            {},
+            [
+                wire(explicit=True, external_ids={}),
+                wire("alternate", explicit=True, external_ids={}),
+            ],
+            "ambiguous_candidates",
+        ),
+        (
+            {"explicit": False},
+            [wire(explicit=True, external_ids={})],
+            "version_conflict",
+        ),
+        (
+            {},
+            [wire(explicit=True, external_ids={}, is_playable=None)],
+            "availability_unknown",
+        ),
+    ],
+)
+def test_continues_search_if_explicit_is_not_the_only_reason_for_review(
+    api: TestClient,
+    upstream: Mock,
+    wait_for_migration,
+    source_metadata: dict[str, bool],
+    candidates: list[dict[str, object]],
+    reason: str,
+) -> None:
+    migration_id, playlists = snapshot(
+        api, source_track(isrc=None, source_metadata=source_metadata)
+    )
+    upstream.side_effect = [page(*candidates), page()]
+
+    assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
+    state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+
+    assert state["counts"] == {"REVIEW_REQUIRED": 1}
+    (item,) = results(api, migration_id, playlists[0])
+    match = item["match"]
+    assert reason in match["reasons"]
+    assert match["search_attempts"] == upstream.call_count == 2
+
+
 def test_explores_original_normalized_and_expanded_queries_in_order(
     api: TestClient, upstream: Mock, wait_for_migration
 ) -> None:
