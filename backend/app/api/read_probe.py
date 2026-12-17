@@ -11,6 +11,7 @@ from app.api.connections import active_connection
 from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession, spotify_read_session
 from app.database.queries import read_credentials
+from app.matching.scorer import canonical_isrc
 from app.providers import spotify, yandex
 from app.providers.spotify_search import SearchResult, SpotifyTrack
 
@@ -140,7 +141,7 @@ def _search_sample(
 
         exact_isrc = track.isrc and any(
             candidate.isrc
-            and candidate.isrc.upper() == track.isrc.upper()
+            and canonical_isrc(candidate.isrc) == track.isrc
             and candidate.is_playable is not False
             and not candidate.restrictions
             for candidate in candidates or []
@@ -228,6 +229,29 @@ def read_probe(
             "library_version": version("yandex-music"),
             "collection_id": yandex_collection_id,
             "sample_count": len(tracks),
+            "recording_fields": {
+                stage: {
+                    field: _coverage(
+                        sum(
+                            values is not None and values.get(field) not in (None, "")
+                            for values in cards
+                        ),
+                        len(cards),
+                    )
+                    for field in ("explicit", "content_warning", "isrc")
+                }
+                for stage, cards in (
+                    ("collection", [track.collection_fields for track in tracks]),
+                    (
+                        "full",
+                        [
+                            track.lookup_fields
+                            for track in tracks
+                            if not track.collection_isrc
+                        ],
+                    ),
+                )
+            },
             "isrc_in_collection": _coverage(
                 sum(bool(track.collection_isrc) for track in tracks), len(tracks)
             ),

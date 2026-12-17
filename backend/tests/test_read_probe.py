@@ -145,7 +145,11 @@ def test_likes_probe_compares_isrc_and_exercises_spotify_read_contract(
                     "revision": 1,
                     "tracks": [
                         short_track(
-                            "11", yandex_track("11", "Embedded", ISRC_EMBEDDED)
+                            "11",
+                            {
+                                **yandex_track("11", "Embedded", ISRC_EMBEDDED),
+                                "explicit": False,
+                            },
                         ),
                         short_track("11"),
                         short_track("22"),
@@ -157,7 +161,13 @@ def test_likes_probe_compares_isrc_and_exercises_spotify_read_contract(
             }
         ),
         sdk_response(
-            [yandex_track("33", "Text only"), yandex_track("22", "Lookup", ISRC_LOOKUP)]
+            [
+                yandex_track("33", "Text only"),
+                {
+                    **yandex_track("22", "Lookup", ISRC_LOOKUP),
+                    "contentWarning": "explicit",
+                },
+            ]
         ),
     ]
     spotify_http.side_effect = [
@@ -201,6 +211,9 @@ def test_likes_probe_compares_isrc_and_exercises_spotify_read_contract(
     source = output["yandex"]
     assert source["library_version"]
     assert source["sample_count"] == 4
+    fields = source["recording_fields"]
+    assert fields["collection"]["explicit"] == {"count": 1, "percent": 25}
+    assert fields["full"]["content_warning"] == {"count": 1, "percent": 33.33}
     assert source["isrc_in_collection"] == {"count": 1, "percent": 25}
     assert source["metadata_lookup_count"] == 3
     assert source["metadata_found_count"] == 2

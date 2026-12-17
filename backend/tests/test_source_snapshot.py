@@ -19,6 +19,9 @@ from app.database.engine import create_database_engine
 from app.database.models import Track
 from app.database.queries import create_connection
 from app.main import create_app
+from app.matching.search import _queries
+from app.services.matching import source_track
+from quality.audit import compare
 
 ROOT = Path(__file__).resolve().parents[1]
 YANDEX = "https://api.music.yandex.net"
@@ -446,3 +449,95 @@ def test_creation_accepts_a_liked_playlist_copy_only_with_likes(
     assert result.status_code == 201
     assert result.json()["options"]["copy_likes_to_playlist"] is True
     upstream.assert_not_called()
+
+
+def test_recording_coverage_and_search_after_sqlite_round_trip(
+    api, upstream, wait_for_migration
+):
+    upstream.side_effect = [
+        response(
+            {
+                "library": {
+                    "tracks": [
+                        entry(
+                            1,
+                            track=track(
+                                1, contentWarning="explicit", isrc="us-aaa-06-00001"
+                            ),
+                        ),
+                        entry(2, track=track(2, explicit=False)),
+                        entry(3, track=track(3, explicit=True, isrc="USAAA0600003")),
+                        entry(4),
+                        entry(5),
+                        entry(6),
+                    ]
+                }
+            }
+        ),
+        response(
+            [
+                track(1, isrc="  "),
+                track(2, contentWarning="explicit"),
+                track(3, explicit=False, isrc="USAAA0600013"),
+                track(4, contentWarning=" Explicit ", isrc="USAAA0600004"),
+                track(5, contentWarning="other", isrc="N/A"),
+                track(6, explicit=False),
+            ]
+        ),
+    ]
+    mid = api.post(
+        "/api/migrations",
+        json={
+            "source_connection_id": 1,
+            "target_connection_id": 2,
+            "include_likes": True,
+        },
+    ).json()["id"]
+    assert api.post(f"/api/migrations/{mid}/start").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    engine = api.app.state.database_engine
+    with Session(engine) as session:
+        sources = [
+            source_track(t)
+            for t in session.scalars(select(Track).order_by(Track.source_id))
+        ]
+        assert [x.normalized.original.explicit for x in sources] == [
+            True,
+            None,
+            None,
+            True,
+            None,
+            False,
+        ]
+        assert sources[1].conflicts == ("explicit_conflict",)
+        assert sources[2].conflicts == ("explicit_conflict", "source_isrc_conflict")
+        assert _queries(sources[0])[0] == "isrc:USAAA0600001"
+        assert _queries(sources[3])[0] == "isrc:USAAA0600004"
+        for index in (1, 2, 4, 5):
+            assert not any(q.startswith("isrc:") for q in _queries(sources[index]))
+    report = compare(Path(engine.url.database), mid)
+    assert report["coverage"] == {
+        "collection": {
+            "present": 3,
+            "explicit": 2,
+            "content_warning": 1,
+            "isrc": 2,
+            "valid_isrc": 2,
+        },
+        "full": {
+            "present": 6,
+            "explicit": 2,
+            "content_warning": 3,
+            "isrc": 3,
+            "valid_isrc": 2,
+        },
+        "sqlite": {
+            "present": 6,
+            "explicit": 3,
+            "content_warning": 3,
+            "isrc": 2,
+            "valid_isrc": 2,
+        },
+    }
+    assert report["counts"]["source_conflicts"] == 2
+    assert upstream.call_count == 2

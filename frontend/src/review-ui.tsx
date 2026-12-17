@@ -23,6 +23,8 @@ export const reviewReasons: Record<string, string> = {
   duration_differs: "Длительность различается",
   version_conflict: "Версии записи различаются",
   version_missing: "Не хватает данных о версии",
+  explicit_conflict: "Противоречивые пометки Explicit и Clean",
+  source_isrc_conflict: "В Яндекс Музыке указаны разные ISRC",
   explicit_unknown: "Не удалось сверить признак explicit",
   isrc_conflict: "ISRC различаются",
   same_isrc: "ISRC совпадает",
@@ -130,11 +132,14 @@ export function TrackDetails({ track }: { track: SourceTrack | Candidate }) {
   const title = source ? track.title : track.name;
   const href = source ? sourceHref(track) : spotifyHref(track);
   const cover = safeHttps(track.cover_url);
-  const versions =
-    (source && track.version) ||
-    track.versions
-      ?.map((version) => versionLabels[version] ?? version)
-      .join(", ");
+  const isrc = source ? track.isrc : track.external_ids_isrc;
+  const versions = source
+    ? [track.version, track.explicit === true && "Explicit"]
+        .filter(Boolean)
+        .join(", ")
+    : track.versions
+        ?.map((version) => versionLabels[version] ?? version)
+        .join(", ");
   return (
     <div className="review-track">
       {cover && (
@@ -166,6 +171,12 @@ export function TrackDetails({ track }: { track: SourceTrack | Candidate }) {
             <dt>Версия</dt>
             <dd>{versions || "—"}</dd>
           </div>
+          {isrc && (
+            <div>
+              <dt>ISRC</dt>
+              <dd>{isrc}</dd>
+            </div>
+          )}
         </dl>
         {href && (
           <a

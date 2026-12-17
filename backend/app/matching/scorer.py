@@ -16,6 +16,8 @@ _RECORDING_CONFLICTS = {
     "artist_identity_uncertain",
     "duration_conflict",
     "isrc_conflict",
+    "explicit_conflict",
+    "source_isrc_conflict",
     "version_conflict",
 }
 
@@ -43,6 +45,7 @@ class MatchTrack:
     normalized: NormalizedTrack
     album: str | None = None
     isrc: str | None = None
+    conflicts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,7 +200,13 @@ def score_candidate(
     )
     same_isrc = left_code is not None and left_code == right_code
 
-    blockers = []
+    blockers = list(source.conflicts)
+    if any(
+        (Version.CLEAN in track.versions and Version.EXPLICIT in track.versions)
+        or (track.original.explicit is False and Version.EXPLICIT in track.versions)
+        for track in (left, right)
+    ):
+        blockers.append("explicit_conflict")
     if title_score is None:
         blockers.append("title_missing")
     elif title_score < 100:

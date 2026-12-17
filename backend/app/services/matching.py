@@ -59,6 +59,16 @@ def source_track(track: Track) -> MatchTrack:
     metadata = track.source_metadata
     version = metadata.get("version")
     explicit = metadata.get("explicit")
+    warning = metadata.get("content_warning")
+    marked = isinstance(warning, str) and warning.strip().casefold() == "explicit"
+    conflicts = []
+    if metadata.get("explicit_conflict") or (marked and explicit is False):
+        conflicts.append("explicit_conflict")
+        explicit = None
+    elif marked:
+        explicit = True
+    if metadata.get("isrc_conflict"):
+        conflicts.append("source_isrc_conflict")
     return MatchTrack(
         normalize_track(
             title=track.title,
@@ -69,6 +79,7 @@ def source_track(track: Track) -> MatchTrack:
         ),
         album=track.album,
         isrc=track.isrc,
+        conflicts=tuple(conflicts),
     )
 
 
@@ -81,7 +92,11 @@ def track_summary(track: Track) -> dict[str, object]:
         "album": track.album,
         "duration_ms": track.duration_ms,
         "isrc": track.isrc,
-        **track.source_metadata,
+        **{
+            key: value
+            for key, value in track.source_metadata.items()
+            if key != "recording_fields"
+        },
     }
 
 
@@ -91,6 +106,7 @@ def candidate_summary(
     track_id = assessment.candidate.id
     candidate = track.summary()
     candidate.update(
+        explicit=track.explicit,
         is_playable=assessment.candidate.available,
         uri=track.uri or f"spotify:track:{track_id}",
         url=track.external_urls.get("spotify")
@@ -129,7 +145,10 @@ def outcome_fields(outcome: SearchOutcome) -> MatchFields:
         "target_track_id": result.selected_id,
         "confidence": next((item.score for item in ranked if item.plausible), None),
         "candidates": [
-            candidate_summary(outcome.tracks_by_id[item.candidate.id], item)
+            {
+                **candidate_summary(outcome.tracks_by_id[item.candidate.id], item),
+                "candidate_count": len(ranked),
+            }
             for item in ranked[:MAX_SAVED_CANDIDATES]
         ],
         "error_message": result.lookup_error,

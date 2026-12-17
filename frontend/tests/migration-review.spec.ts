@@ -9,6 +9,7 @@ const baseCandidate: Candidate = {
   artists: ["Ёлка"],
   album: "Концертный альбом",
   duration_ms: 187_000,
+  external_ids_isrc: "USAAA0600002",
   versions: ["live"],
   url: `https://open.spotify.com/track/${target}`,
   cover_url: "https://i.scdn.co/image/test",
@@ -28,6 +29,8 @@ const first: MatchDetail = {
     album: "Первый альбом",
     duration_ms: 180_000,
     version: "Live 2012",
+    explicit: true,
+    isrc: "USAAA0600001",
     source_url: "https://music.yandex.ru/track/1",
     cover_url: "https://avatars.yandex.net/test",
   },
@@ -352,7 +355,9 @@ test("reviews visible candidates, changes the query, selects a candidate and adv
   await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
   const dialog = page.getByRole("dialog", { name: "Проверка трека" });
   await expect(dialog.getByText("Первый альбом")).toBeVisible();
-  await expect(dialog.getByText("Live 2012")).toBeVisible();
+  await expect(dialog.getByText("Live 2012, Explicit")).toBeVisible();
+  await expect(dialog.getByText("USAAA0600001")).toBeVisible();
+  await expect(dialog.getByText("USAAA0600002").first()).toBeVisible();
   await expect(dialog.getByText("3:07").first()).toBeVisible();
   await expect(dialog.getByText("Вариант F")).toHaveCount(0);
   await expect(

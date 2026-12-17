@@ -10,6 +10,7 @@ from yandex_music import Track as YandexTrack
 
 from app.api.errors import ApiError
 from app.database.models import Migration, Playlist, PlaylistItem, Track
+from app.matching.scorer import canonical_isrc
 from app.providers import yandex
 
 TRACK_BATCH_SIZE = 50
@@ -29,6 +30,42 @@ def _cover_url(uri: str) -> str:
     return url if url.startswith(("https://", "http://")) else f"https://{url}"
 
 
+def _recording_fields(
+    record: Track, inline: YandexTrack | None, full: YandexTrack | None
+) -> dict[str, Any]:
+    # Track rows can be reused by later migrations. Resolve only fresh evidence.
+    fields = {
+        "collection": yandex.recording_fields(inline),
+        "full": yandex.recording_fields(full),
+    }
+    metadata = dict(record.source_metadata)
+    for key in ("explicit", "content_warning", "explicit_conflict", "isrc_conflict"):
+        metadata.pop(key, None)
+    metadata["recording_fields"] = fields
+    flags: set[bool] = set()
+    codes: set[str] = set()
+    for data in fields.values():
+        if data is None:
+            continue
+        if isinstance(flag := data["explicit"], bool):
+            flags.add(flag)
+        warning = data["content_warning"]
+        if isinstance(warning, str) and warning.strip().casefold() == "explicit":
+            flags.add(True)
+            metadata["content_warning"] = "explicit"
+        raw = data["isrc"]
+        if isinstance(raw, str) and (code := canonical_isrc(raw)):
+            codes.add(code)
+    if len(flags) > 1:
+        metadata["explicit_conflict"] = True
+    elif flags:
+        metadata["explicit"] = flags.pop()
+    if len(codes) > 1:
+        metadata["isrc_conflict"] = True
+    record.isrc = next(iter(codes)) if len(codes) == 1 else None
+    return metadata
+
+
 def _apply_metadata(
     record: Track, entry: yandex.SourceEntry, full: YandexTrack | None
 ) -> None:
@@ -43,10 +80,8 @@ def _apply_metadata(
             record.album = track.albums[0].title
         if track.duration_ms is not None:
             record.duration_ms = track.duration_ms
-        if track.isrc:
-            record.isrc = track.isrc
 
-    metadata = dict(record.source_metadata)
+    metadata = _recording_fields(record, entry.track, full)
     album_id = entry.album_id or next(
         (
             str(track.albums[0].id)
@@ -66,8 +101,6 @@ def _apply_metadata(
     for track in reversed(variants):
         if track.version is not None:
             metadata["version"] = track.version
-        if track.explicit is not None:
-            metadata["explicit"] = track.explicit
         if track.cover_uri:
             metadata["cover_url"] = _cover_url(track.cover_uri)
     record.source_metadata = metadata

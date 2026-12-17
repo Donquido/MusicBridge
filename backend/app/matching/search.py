@@ -138,7 +138,7 @@ def search_candidates(
         assessment = _assess(source, tracks, thresholds)
         if assessment.status == MatchStatus.MATCHED or (
             assessment.status == MatchStatus.REVIEW_REQUIRED
-            and assessment.reasons == ("explicit_unknown",)
+            and (assessment.reasons == ("explicit_unknown",) or source.conflicts)
         ):
             break
         if page.next and offset + _PAGE_SIZE <= _MAX_OFFSET:

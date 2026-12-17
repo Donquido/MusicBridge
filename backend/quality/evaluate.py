@@ -141,6 +141,9 @@ def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, ob
         "auto_match_coverage": automatic / len(cases) if cases else None,
         "precision_target_met": precision is not None and precision >= TARGET_PRECISION,
         "status_counts": dict(statuses),
+        "review_share": statuses[MatchStatus.REVIEW_REQUIRED.value] / len(cases)
+        if cases
+        else None,
         "category_counts": dict(categories),
         "search_requests": search_requests,
         "attempt_distribution": dict(distribution),

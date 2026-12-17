@@ -21,6 +21,8 @@ interface TrackMetadata {
 }
 
 export interface SourceTrack extends TrackMetadata {
+  explicit?: boolean;
+  isrc?: string | null;
   id: number;
   source_id: string;
   title: string;
@@ -29,6 +31,7 @@ export interface SourceTrack extends TrackMetadata {
 }
 
 export interface Candidate extends TrackMetadata {
+  external_ids_isrc?: string | null;
   id: string;
   name: string;
   url?: string | null;

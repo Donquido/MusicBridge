@@ -8,6 +8,8 @@ from urllib.parse import quote
 from yandex_music import Client, Playlist, Track
 from yandex_music.exceptions import TimedOutError, UnauthorizedError, YandexMusicError
 
+from app.matching.scorer import canonical_isrc
+
 PROVIDER = "yandex"
 REQUEST_TIMEOUT = 10
 
@@ -96,10 +98,25 @@ class SampleTrack:
     duration_ms: int | None = None
     lookup_isrc: str | None = None
     metadata_found: bool = False
+    collection_fields: dict[str, bool | str | None] | None = None
+    lookup_fields: dict[str, bool | str | None] | None = None
 
     @property
     def isrc(self) -> str | None:
         return self.collection_isrc or self.lookup_isrc
+
+
+def recording_fields(track: Track | None) -> dict[str, bool | str | None] | None:
+    """Keep unknown flags distinct from an explicit False in the SDK response."""
+    if track is None:
+        return None
+    return {
+        "explicit": track.explicit if isinstance(track.explicit, bool) else None,
+        "content_warning": track.content_warning
+        if isinstance(track.content_warning, str)
+        else None,
+        "isrc": track.isrc if isinstance(track.isrc, str) else None,
+    }
 
 
 def _track_id(value: str | int) -> str:
@@ -143,8 +160,9 @@ def sample_tracks(
                 source_id,
                 embedded.title if embedded else None,
                 _artist(embedded),
-                embedded.isrc.strip() or None if embedded and embedded.isrc else None,
+                canonical_isrc(embedded.isrc) if embedded else None,
                 embedded.duration_ms if embedded else None,
+                collection_fields=recording_fields(embedded),
             )
             if len(tracks) == sample_size:
                 break
@@ -168,7 +186,8 @@ def sample_tracks(
                     title=track.title or full.title,
                     artist=track.artist or _artist(full),
                     duration_ms=track.duration_ms or full.duration_ms,
-                    lookup_isrc=full.isrc.strip() or None if full.isrc else None,
+                    lookup_isrc=canonical_isrc(full.isrc),
+                    lookup_fields=recording_fields(full),
                     metadata_found=True,
                 )
     return list(tracks.values()), len(lookup_ids)

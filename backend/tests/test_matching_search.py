@@ -20,6 +20,8 @@ from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.database.queries import create_connection
 from app.main import create_app
 from app.providers import spotify, yandex
+from app.services.source_snapshot import _apply_metadata
+from quality.audit import compare
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 ISRC = "USAAA0600001"
@@ -1102,3 +1104,152 @@ def test_each_completed_track_unlocks_one_new_quota_retry(
     wait_for_migration(api, mid, "AWAITING_REVIEW")
     assert upstream.call_count == 4
     assert all(call.args[0].method == "GET" for call in upstream.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("inline", "full", "candidate", "expected", "reason"),
+    [
+        ({"contentWarning": "explicit"}, {}, {"explicit": True}, "MATCHED", None),
+        ({}, {"contentWarning": "explicit"}, {"explicit": True}, "MATCHED", None),
+        ({}, {}, {"explicit": True}, "REVIEW_REQUIRED", "explicit_unknown"),
+        (
+            {"explicit": False},
+            {"contentWarning": "explicit"},
+            {"explicit": True},
+            "REVIEW_REQUIRED",
+            "explicit_conflict",
+        ),
+        (
+            {},
+            {"explicit": False, "contentWarning": "explicit"},
+            {"explicit": False},
+            "REVIEW_REQUIRED",
+            "explicit_conflict",
+        ),
+        (
+            {"explicit": True},
+            {"explicit": False},
+            {"explicit": True},
+            "REVIEW_REQUIRED",
+            "explicit_conflict",
+        ),
+        (
+            {},
+            {"contentWarning": "explicit"},
+            {"explicit": False},
+            "REVIEW_REQUIRED",
+            "version_conflict",
+        ),
+        (
+            {},
+            {"contentWarning": "explicit"},
+            {"explicit": True, "name": "Numb (Clean)"},
+            "REVIEW_REQUIRED",
+            "version_conflict",
+        ),
+        (
+            {"isrc": ISRC},
+            {"isrc": "GBBBB0600002"},
+            {},
+            "REVIEW_REQUIRED",
+            "source_isrc_conflict",
+        ),
+        ({"isrc": ISRC}, {}, {"is_playable": False}, "UNAVAILABLE", "unavailable"),
+        (
+            {"isrc": ISRC},
+            {},
+            {"is_playable": None},
+            "REVIEW_REQUIRED",
+            "availability_unknown",
+        ),
+        (
+            {"isrc": ISRC},
+            {},
+            {"duration_ms": 100000},
+            "REVIEW_REQUIRED",
+            "duration_conflict",
+        ),
+        (
+            {"isrc": ISRC},
+            {},
+            {"name": "Numb (Live)"},
+            "REVIEW_REQUIRED",
+            "version_conflict",
+        ),
+        (
+            {"isrc": ISRC},
+            {},
+            {"name": "Numb (Remix)"},
+            "REVIEW_REQUIRED",
+            "version_conflict",
+        ),
+    ],
+)
+def test_recording_evidence_does_not_override_strict_checks(
+    api, upstream, wait_for_migration, inline, full, candidate, expected, reason
+):
+    track = source_track()
+    embedded = yandex.Track.de_json({"id": 11, **inline}, None)
+    entry = yandex.SourceEntry("11", None, None, None, embedded)
+    _apply_metadata(track, entry, yandex.Track.de_json({"id": 11, **full}, None))
+    mid, lists = snapshot(api, track)
+    upstream.side_effect = lambda request: page(wire(**candidate))
+    api.post(f"/api/migrations/{mid}/start")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    item = results(api, mid, lists[0])[0]["match"]
+    assert item["status"] == expected
+    if reason:
+        assert reason in item["reasons"]
+    else:
+        upstream.assert_called_once()
+    assert item["candidates"][0]["explicit"] == candidate.get("explicit", False)
+    first = upstream.call_args_list[0].args[0].url.params["q"]
+    if inline.get("isrc") == ISRC and "isrc" not in full:
+        assert first == f"isrc:{ISRC}"
+    else:
+        assert first.startswith("track:")
+
+
+def test_offline_audit_replays_complete_results_and_protects_decisions(
+    api, upstream, wait_for_migration
+):
+    mid, _ = snapshot(
+        api, *(source_track(str(i), source_metadata={}, isrc=None) for i in range(5))
+    )
+    upstream.side_effect = [page(wire(explicit=True)) for _ in range(5)]
+    url = f"/api/migrations/{mid}"
+    assert api.post(url + "/start").status_code == 202
+    assert wait_for_migration(api, mid, "AWAITING_REVIEW")["counts"] == {
+        "REVIEW_REQUIRED": 5
+    }
+    engine = api.app.state.database_engine
+    path = Path(engine.url.database)
+    assert compare(path, mid)["changes"] == []
+    with Session(engine) as session, session.begin():
+        rows = session.scalars(select(Match).order_by(Match.id)).all()
+        for row in rows:
+            session.get_one(Track, row.track_id).source_metadata = {
+                "content_warning": "explicit",
+            }
+        rows[1].manually_selected = True
+        rows[2].candidates = [{**rows[2].candidates[0], "candidate_count": 6}]
+        rows[3].candidates = [
+            {k: v for k, v in rows[3].candidates[0].items() if k != "explicit"}
+        ]
+        rows[4].status = "SKIPPED"
+    before = api.get(url + "/tracks?status=all").json()
+    report = compare(path, mid)
+    assert report["incomplete_review_ids"] == [3, 4]
+    assert report["counts"]["protected"] == 2
+    assert report["counts"]["rescored"] == 1
+    (change,) = report["changes"]
+    assert change["match_id"] == 1
+    assert change["before"]["status"] == "REVIEW_REQUIRED"
+    assert change["after"]["status"] == "MATCHED"
+    assert change["after"]["score"] == 100
+    assert before == api.get(url + "/tracks?status=all").json()
+    with Session(engine) as session, session.begin():
+        session.get_one(Migration, mid).confirmed_import = {"test": True}
+    locked = compare(path, mid)
+    assert locked["counts"]["protected"] == 5 and not locked["changes"]
+    assert upstream.call_count == 5

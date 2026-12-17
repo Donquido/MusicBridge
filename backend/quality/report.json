@@ -46,6 +46,7 @@
       "precision": 0.9836065573770492,
       "precision_target_met": true,
       "requests_per_track": 3.26,
+      "review_share": 0.24166666666666667,
       "search_requests": 391,
       "status_counts": {
         "ERROR": 0,
@@ -95,6 +96,7 @@
       "precision": 0.9836065573770492,
       "precision_target_met": true,
       "requests_per_track": 3.26,
+      "review_share": 0.24166666666666667,
       "search_requests": 391,
       "status_counts": {
         "ERROR": 0,
