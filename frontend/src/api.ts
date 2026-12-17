@@ -24,7 +24,28 @@ export interface Migration {
 
 export type MigrationAction = "pause" | "resume" | "cancel" | "retry";
 
+export interface SpotifyUsage {
+  total: number;
+  historical_estimate: number | null;
+  operations: Record<
+    "search" | "manual" | "library" | "write" | "verify" | "oauth",
+    number
+  >;
+  retries: number;
+  after_refresh: number;
+  rate_limited: number;
+  quota_exceeded: number;
+  cache_hits: number;
+  positions: number;
+  unique_tracks: number;
+  processed_tracks: number;
+  searched_tracks: number;
+  searches_per_track: number | null;
+  distribution: Record<string, number>;
+}
+
 export interface MigrationProgress {
+  spotify_usage?: SpotifyUsage;
   id: number;
   status: string;
   phase: string;

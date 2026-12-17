@@ -8,6 +8,7 @@ import {
   errorMessage,
   type MigrationAction,
   type MigrationProgress,
+  type SpotifyUsage,
 } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
@@ -271,6 +272,9 @@ export function ProgressScreen({
             )}
             {actionError && <Notice message={actionError} />}
           </Card>
+          {progress.spotify_usage && (
+            <SpotifyStats usage={progress.spotify_usage} />
+          )}
         </>
       )}
     </div>
@@ -385,5 +389,103 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
         </Card>
       )}
     </>
+  );
+}
+
+function SpotifyStats({ usage }: { usage: SpotifyUsage }) {
+  const ops = usage.operations;
+  const attempts = Object.entries(usage.distribution);
+  return (
+    <Card className="form-card">
+      <h2>Запросы к Spotify</h2>
+      <p className="muted small">
+        Обработано уникальных треков {number.format(usage.processed_tracks)} из{" "}
+        {number.format(usage.unique_tracks)} · Позиций в коллекциях{" "}
+        {number.format(usage.positions)}
+      </p>
+      {usage.historical_estimate !== null && (
+        <p className="small">
+          До включения счётчика было примерно{" "}
+          {number.format(usage.historical_estimate)} поисковых запросов. Они не
+          входят в статистику ниже.
+        </p>
+      )}
+      <Counters
+        values={[
+          ["Всего запросов", usage.total],
+          ["Автопоиск", ops.search],
+          ["Треков с запросами", usage.searched_tracks],
+          ...(usage.searches_per_track === null
+            ? []
+            : [
+                ["Запросов на трек", usage.searches_per_track] as [
+                  string,
+                  number,
+                ],
+              ]),
+        ]}
+      />
+      <details className="spotify-stats">
+        <summary>Операции и повторы</summary>
+        <Counters
+          values={[
+            ["Ручной подбор", ops.manual],
+            ["Проверка лайков", ops.library],
+            ["Запись", ops.write],
+            ["Сверка плейлистов", ops.verify],
+            ["OAuth и профиль", ops.oauth],
+          ]}
+        />
+        <p className="muted small">
+          Следующие показатели уже учтены в общем числе запросов.
+        </p>
+        <Counters
+          values={[
+            ["Повторы HTTP", usage.retries],
+            ["После обновления токена", usage.after_refresh],
+            ["Ограничения частоты", usage.rate_limited],
+            ["Исчерпания квоты", usage.quota_exceeded],
+          ]}
+        />
+        {usage.cache_hits > 0 && (
+          <p>
+            Выборов из сохранённых кандидатов без запроса —{" "}
+            {number.format(usage.cache_hits)}
+          </p>
+        )}
+      </details>
+      {attempts.length > 0 && (
+        <div>
+          <h3>Автопоиск по числу попыток</h3>
+          <p className="muted small">
+            Среднее и распределение учитывают треки хотя бы с одним запросом
+            автопоиска, включая незавершённые.
+          </p>
+          <table className="attempts-table">
+            <thead>
+              <tr>
+                <th>Попыток на трек</th>
+                <th>Треков</th>
+              </tr>
+            </thead>
+            <tbody>
+              {attempts.map(([n, count]) => (
+                <tr key={n}>
+                  <th scope="row">{n}</th>
+                  <td>
+                    <span
+                      style={{
+                        width: (count / usage.searched_tracks) * 100 + "%",
+                      }}
+                    />
+                    {number.format(count)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
   );
 }

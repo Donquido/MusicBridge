@@ -1136,3 +1136,39 @@ fieldset {
 .result-destinations svg {
   flex: none;
 }
+
+.spotify-stats summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.spotify-stats > * + * {
+  margin-top: 12px;
+}
+.attempts-table {
+  width: 100%;
+  margin-top: 10px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.attempts-table th {
+  text-align: left;
+  font-weight: 500;
+  padding: 5px 8px 5px 0;
+}
+.attempts-table td,
+.attempts-table th:last-child {
+  text-align: right;
+  width: 62%;
+}
+.attempts-table td {
+  position: relative;
+  padding: 4px 8px;
+  font-weight: 600;
+}
+.attempts-table td span {
+  position: absolute;
+  inset: 3px auto 3px 0;
+  background: var(--primary);
+  opacity: 0.14;
+  border-radius: 4px;
+}

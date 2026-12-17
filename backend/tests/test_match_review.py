@@ -246,6 +246,8 @@ def test_review_detail_can_select_change_skip_and_reset_without_network(
     reopened = api.patch(url, json={"action": "reset"}).json()
     assert reopened["status"] == "REVIEW_REQUIRED"
     assert reopened["manually_selected"] is False
+    stats = api.get("/api/migrations/1/progress").json()["spotify_usage"]
+    assert stats["cache_hits"] == 1 and stats["total"] == 0
     assert reopened["candidates"] == detail["candidates"]
     assert api.patch(url, json=selection).json()["target_track_id"] == ALTERNATIVE
     upstream.assert_not_called()
@@ -392,6 +394,9 @@ def test_bulk_search_reports_partial_progress_and_stops_at_quota(
     }
     assert api.get("/api/matches/1").json()["candidates"][0]["id"] == LINKED_TRACK
     assert api.get("/api/matches/3").json()["search_attempts"] == 0
+    stats = api.get("/api/migrations/1/progress").json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count
+    assert stats["operations"]["manual"] == 3 and stats["quota_exceeded"] == 1
     assert upstream.call_count == 3
 
 

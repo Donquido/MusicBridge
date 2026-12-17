@@ -1,4 +1,6 @@
 from base64 import urlsafe_b64encode
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 from time import sleep, time
@@ -107,6 +109,23 @@ class RequestBudget:
     remaining: int
 
 
+attempt_observer: ContextVar[Callable[[str, bool, bool, str | None], None] | None] = (
+    ContextVar("spotify_attempt", default=None)
+)
+
+
+def _operation(method: str, url: str) -> str:
+    if url in {TOKEN_URL, PROFILE_URL}:
+        return "oauth"
+    if method.upper() not in {"GET", "HEAD"}:
+        return "write"
+    if url == API_URL + "/me/library/contains":
+        return "library"
+    if url == API_URL + "/search" or url.startswith(API_URL + "/tracks/"):
+        return "search"
+    return "verify"
+
+
 class SpotifyClient:
     def __init__(
         self,
@@ -163,6 +182,7 @@ class SpotifyClient:
         params: httpx.QueryParams | dict[str, str] | None = None,
         json: dict[str, object] | None = None,
         budget: RequestBudget | None = None,
+        after_refresh: bool = False,
     ) -> httpx.Response:
         if not path.startswith("/"):
             raise ValueError("Spotify API path must start with a slash")
@@ -173,6 +193,7 @@ class SpotifyClient:
             params=params,
             json=json,
             budget=budget,
+            after_refresh=after_refresh,
         )
 
     def profile(self, access_token: str) -> Account:
@@ -216,9 +237,21 @@ class SpotifyClient:
         params: httpx.QueryParams | dict[str, str] | None = None,
         json: dict[str, object] | None = None,
         budget: RequestBudget | None = None,
+        after_refresh: bool = False,
     ) -> httpx.Response:
         safe_read = method.upper() in {"GET", "HEAD"}
         oauth = url == TOKEN_URL
+        observer = attempt_observer.get()
+
+        def record(error: str | None = None) -> None:
+            if observer is not None:
+                observer(
+                    _operation(method, url),
+                    attempt > 0,
+                    after_refresh and attempt == 0,
+                    error,
+                )
+
         attempt = 0
         while True:
             if budget is not None:
@@ -231,6 +264,7 @@ class SpotifyClient:
                     method, url, data=data, headers=headers, params=params, json=json
                 )
             except httpx.RequestError as exc:
+                record()
                 status = 504 if isinstance(exc, httpx.TimeoutException) else 502
                 if (
                     not safe_read
@@ -243,10 +277,12 @@ class SpotifyClient:
                 transient = isinstance(exc, TRANSIENT_ERRORS)
             else:
                 if response.is_success:
+                    record()
                     return response
                 error = self._response_error(
                     response, oauth=oauth, write=not safe_read and not oauth
                 )
+                record(error.code)
                 transient = 500 <= response.status_code <= 599
                 if error.code == "spotify_rate_limited":
                     delay = (

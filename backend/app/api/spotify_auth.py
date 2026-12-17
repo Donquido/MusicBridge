@@ -281,7 +281,12 @@ class SpotifySession:
                     raise
         self._refresh_profile()
         return self.client.api_request(
-            "GET", path, self.tokens.access_token, params=params, budget=budget
+            "GET",
+            path,
+            self.tokens.access_token,
+            params=params,
+            budget=budget,
+            after_refresh=True,
         )
 
     def _ensure_connected(self) -> None:
@@ -317,10 +322,15 @@ class SpotifySession:
         params: dict[str, str] | None = None,
         json: dict[str, object] | None = None,
     ) -> httpx.Response:
-        def send() -> httpx.Response:
+        def send(after_refresh: bool = False) -> httpx.Response:
             self._ensure_connected()
             return self.client.api_request(
-                method, path, self.tokens.access_token, params=params, json=json
+                method,
+                path,
+                self.tokens.access_token,
+                params=params,
+                json=json,
+                after_refresh=after_refresh,
             )
 
         if self.tokens.expires_at > time():
@@ -330,7 +340,7 @@ class SpotifySession:
                 # A rejected request did not write. Refresh once and verify the account.
                 pass
         self._refresh_profile()
-        return send()
+        return send(after_refresh=True)
 
     def save_liked_tracks(self, uris: list[str]) -> None:
         self._write("PUT", "/me/library", params=_library_params(uris))

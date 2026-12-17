@@ -257,3 +257,47 @@ test("keeps the last snapshot on a failed poll and shows import counts after rec
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(server.actions).toEqual([]);
 });
+
+test("separates historical estimates and measured search attempts on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const server = await mockProgress(page, {
+    ...sample,
+    spotify_usage: {
+      total: 12,
+      historical_estimate: 45,
+      operations: {
+        search: 7,
+        manual: 1,
+        library: 1,
+        verify: 1,
+        write: 2,
+        oauth: 0,
+      },
+      retries: 1,
+      after_refresh: 0,
+      rate_limited: 1,
+      quota_exceeded: 0,
+      cache_hits: 0,
+      positions: 10,
+      unique_tracks: 8,
+      processed_tracks: 5,
+      searched_tracks: 4,
+      searches_per_track: 1.75,
+      distribution: { "1": 3, "4": 1 },
+    },
+  });
+  await page.goto("/#migration/9");
+  await expect(page.getByText(/примерно 45 поисковых/)).toBeVisible();
+  await expect(page.getByText("1,75", { exact: true })).toBeVisible();
+  await expect(page.getByRole("row", { name: "1 3" })).toBeVisible();
+  await page.getByText("Операции и повторы").click();
+  await expect(page.getByText("Ограничения частоты")).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+  await page.reload();
+  await expect(page.getByText("1,75", { exact: true })).toBeVisible();
+  expect(server.actions).toEqual([]);
+});

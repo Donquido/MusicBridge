@@ -192,6 +192,9 @@ def test_confirmation_queues_unique_uris_and_uses_batches_of_40_and_1(
     assert [row["batch_index"] for row in log["items"]] == [0] * 40 + [1]
     assert all(row["save_attempts"] == 1 and row["imported_at"] for row in log["items"])
     assert api.post(IMPORT, json=payload).json()["status"] == "COMPLETED"
+    stats = api.get("/api/migrations/1/progress").json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count
+    assert stats["operations"]["library"] == stats["operations"]["write"] == 2
     assert upstream.call_count == 4
 
 
@@ -243,6 +246,9 @@ def test_lost_acknowledgement_is_reconciled_without_another_put(
     assert api.post(IMPORT, json=confirmation(api)).status_code == 200
     wait_for_migration(api, 1, "COMPLETED")
     log = journal(api)
+    stats = api.get("/api/migrations/1/progress").json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count == 3
+    assert stats["operations"]["library"] == 2 and stats["operations"]["write"] == 1
     assert log["counts"] == {"ALREADY_SAVED": 1, "CONFIRMED_AFTER_ATTEMPT": 1}
     assert log["items"][1]["initially_saved"] is False
     requests = [item.args[0] for item in upstream.call_args_list]

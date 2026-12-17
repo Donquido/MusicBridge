@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
 from app.services.import_report import build_report
 from app.services.matching import pending_count
+from app.services.spotify_usage import usage_summary
 
 
 def migration_progress(session: Session, migration: Migration) -> dict[str, object]:
@@ -21,11 +22,15 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
             .group_by(Match.status)
         ).all()
     )
+    positions, unique_tracks = session.execute(
+        items.with_only_columns(
+            func.count(PlaylistItem.id), func.count(PlaylistItem.track_id.distinct())
+        )
+    ).one()
+    matched_tracks = unique_tracks - pending_count(session, migration.id)
     import_counts = None
     if migration.phase == "FETCHING":
-        processed = (
-            session.scalar(items.with_only_columns(func.count(PlaylistItem.id))) or 0
-        )
+        processed = positions
         collections, known_sizes, total = session.execute(
             select(
                 func.count(),
@@ -43,13 +48,8 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
         total = report.summary["destination_positions"]
         processed = total - import_counts["pending"]
     else:
-        total = (
-            session.scalar(
-                items.with_only_columns(func.count(PlaylistItem.track_id.distinct()))
-            )
-            or 0
-        )
-        processed = total - pending_count(session, migration.id)
+        total = unique_tracks
+        processed = matched_tracks
 
     track = None
     if migration.current_track_id is not None:
@@ -63,6 +63,12 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
 
     return {
         "id": migration.id,
+        "spotify_usage": dict(
+            usage_summary(session, migration.id),
+            positions=positions,
+            unique_tracks=unique_tracks,
+            processed_tracks=matched_tracks,
+        ),
         "status": migration.status,
         "phase": migration.phase,
         "error": migration.error_message,

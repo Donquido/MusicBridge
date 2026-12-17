@@ -30,6 +30,7 @@ from app.services.matching import (
     source_track,
     track_summary,
 )
+from app.services.spotify_usage import meter_spotify, record_candidate_hit
 
 router = APIRouter(prefix="/api", tags=["matches"])
 _TRACK_ID = r"[A-Za-z0-9]{22}"
@@ -144,7 +145,12 @@ def _read_candidate(
         source = source_track(session.get_one(Track, match.track_id))
     settings = request.app.state.settings
     budget = RequestBudget(settings.match_max_search_attempts)
-    with spotify_read_session(connection_id, request) as reader:
+    with (
+        meter_spotify(
+            request.app.state.database_engine, match.migration_id, manual=True
+        ),
+        spotify_read_session(connection_id, request) as reader,
+    ):
         response = reader.get(f"/tracks/{track_id}", {}, budget=budget)
     try:
         candidate = SpotifyTrack.model_validate_json(response.content)
@@ -206,6 +212,8 @@ def update_match(
                 if candidate is None:
                     raise ApiError(404, "match_candidate_not_found")
         _update_decision(match, decision.action, candidate)
+        if isinstance(decision, SelectCandidate) and decision.candidate_id is not None:
+            record_candidate_hit(session, match.migration_id)
         return _detail(match, session.get_one(Track, match.track_id))
 
 
@@ -218,7 +226,12 @@ def _search_match(
         source = source_track(session.get_one(Track, match.track_id))
 
     settings = request.app.state.settings
-    with spotify_read_session(connection_id, request) as reader:
+    with (
+        meter_spotify(
+            request.app.state.database_engine, match.migration_id, manual=True
+        ),
+        spotify_read_session(connection_id, request) as reader,
+    ):
         outcome = search_candidates(
             reader,
             source,

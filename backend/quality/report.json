@@ -8,6 +8,12 @@
   },
   "splits": {
     "holdout": {
+      "attempt_distribution": {
+        "1": 36,
+        "2": 15,
+        "3": 10,
+        "5": 59
+      },
       "auto_match_coverage": 0.5083333333333333,
       "auto_matches": 61,
       "category_counts": {
@@ -39,6 +45,7 @@
       ],
       "precision": 0.9836065573770492,
       "precision_target_met": true,
+      "requests_per_track": 3.26,
       "search_requests": 391,
       "status_counts": {
         "ERROR": 0,
@@ -50,6 +57,12 @@
       "total": 120
     },
     "tuning": {
+      "attempt_distribution": {
+        "1": 36,
+        "2": 15,
+        "3": 10,
+        "5": 59
+      },
       "auto_match_coverage": 0.5083333333333333,
       "auto_matches": 61,
       "category_counts": {
@@ -81,6 +94,7 @@
       ],
       "precision": 0.9836065573770492,
       "precision_target_met": true,
+      "requests_per_track": 3.26,
       "search_requests": 391,
       "status_counts": {
         "ERROR": 0,

@@ -35,6 +35,7 @@ from app.services.playlist_creation import (
 )
 from app.services.playlist_filling import run_playlist_filling
 from app.services.source_snapshot import run_source
+from app.services.spotify_usage import meter_spotify
 
 Action = Literal["start", "pause", "resume", "cancel", "retry"]
 RUNNING = ("FETCHING", "MATCHING", "IMPORTING")
@@ -83,6 +84,8 @@ class MigrationWorker:
         if not Path(self.engine.url.database).is_file():
             return
         schema = inspect(self.engine)
+        if not schema.has_table("spotify_usage"):
+            return
         try:
             columns = schema.get_columns("migrations")
             import_columns = schema.get_columns("import_items")
@@ -291,7 +294,8 @@ class MigrationWorker:
             return
         try:
             if migration.phase == "IMPORTING":
-                self._run_import(migration, can_run)
+                with meter_spotify(self.engine, migration_id):
+                    self._run_import(migration, can_run)
             elif migration.phase == "FETCHING":
                 with Session(self.engine) as session:
                     source = active_connection(session, migration.source_connection_id)

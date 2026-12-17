@@ -92,6 +92,7 @@ def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, ob
     categories = Counter(category for case in cases for category in case.categories)
     correct = 0
     search_requests = 0
+    distribution: Counter[int] = Counter()
     false_positives = []
     for case in cases:
         raw = case.source
@@ -114,6 +115,7 @@ def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, ob
         result = outcome.match
         statuses[result.status.value] += 1
         search_requests += outcome.attempts
+        distribution[outcome.attempts] += 1
         if result.status == MatchStatus.MATCHED:
             if result.selected_id in case.accepted_target_ids:
                 correct += 1
@@ -141,6 +143,8 @@ def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, ob
         "status_counts": dict(statuses),
         "category_counts": dict(categories),
         "search_requests": search_requests,
+        "attempt_distribution": dict(distribution),
+        "requests_per_track": round(search_requests / len(cases), 2) if cases else None,
         "false_positives": false_positives,
     }
 

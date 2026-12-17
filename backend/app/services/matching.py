@@ -18,6 +18,7 @@ from app.matching.scorer import (
 from app.matching.search import SearchOutcome, SearchReader, search_candidates
 from app.providers.spotify import SpotifyError
 from app.providers.spotify_search import SpotifyTrack
+from app.services.spotify_usage import meter_spotify
 
 _BATCH_SIZE = 50
 MAX_SAVED_CANDIDATES = 5
@@ -181,12 +182,13 @@ def run_matching(
         for track in tracks:
             if not begin_track(track.id):
                 return False
-            outcome = search_candidates(
-                reader,
-                source_track(track),
-                max_attempts=max_attempts,
-                thresholds=thresholds,
-            )
+            with meter_spotify(engine, migration_id, track_key=track.id):
+                outcome = search_candidates(
+                    reader,
+                    source_track(track),
+                    max_attempts=max_attempts,
+                    thresholds=thresholds,
+                )
             error = outcome.error
             should_stop = error is not None and (
                 error.status_code in {401, 403, 429} or error.status_code >= 500

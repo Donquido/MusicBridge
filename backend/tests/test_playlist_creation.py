@@ -223,6 +223,10 @@ def test_unconfirmed_response_waits_for_manual_decision_without_repeating_post(
         ("GET", f"/v1/playlists/{TARGET}"),
         ("POST", "/v1/me/playlists"),
     ]
+    stats = api.get(f"{MIGRATION}/progress").json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count == 4
+    assert stats["operations"]["verify"] == stats["operations"]["oauth"] == 1
+    assert stats["operations"]["write"] == 2
     assert requests[2].url.params["fields"] == "id,owner(id),public"
 
 

@@ -38,6 +38,7 @@ from app.services.playlist_creation import (
     queue_playlist_creation,
 )
 from app.services.playlist_filling import playlist_items_for, queue_playlist_filling
+from app.services.spotify_usage import meter_spotify
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
 
@@ -177,6 +178,8 @@ def get_migration_progress(
         migration = session.get(Migration, migration_id)
         if migration is None:
             raise ApiError(404, "migration_not_found")
+        if not request.app.state.migration_worker.available:
+            raise ApiError(503, "migration_schema_unavailable")
         response.headers["Cache-Control"] = "no-store"
         return migration_progress(session, migration)
 
@@ -381,7 +384,10 @@ def resolve_playlist_creation(
     if isinstance(resolution, ConfirmCreatedPlaylist):
         with Session(request.app.state.database_engine) as session:
             _, _, saved = _unresolved_playlist(session, migration_id, playlist_id)
-        with spotify_read_session(saved.plan.target_connection_id, request) as reader:
+        with (
+            meter_spotify(request.app.state.database_engine, migration_id),
+            spotify_read_session(saved.plan.target_connection_id, request) as reader,
+        ):
             if reader.account_id != saved.plan.target_account_id:
                 raise spotify.ReauthorizationRequired
             reader.verify_private_playlist(resolution.target_playlist_id)

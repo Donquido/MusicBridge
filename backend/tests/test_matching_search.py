@@ -362,7 +362,11 @@ def test_http_retries_use_the_same_budget_and_explicit_retry_repeats_error(
     assert wait_for_migration(api, migration_id, "AWAITING_REVIEW")["counts"] == {
         "MATCHED": 2
     }
-    assert upstream.call_count == 4
+    stats = api.get(f"/api/migrations/{migration_id}/progress").json()["spotify_usage"]
+    assert stats["total"] == stats["operations"]["search"] == upstream.call_count == 4
+    assert stats["distribution"] == {"1": 1, "3": 1}
+    assert stats["retries"] == 1
+    assert stats["searches_per_track"] == 2
 
 
 @pytest.mark.parametrize("budget", [2], indirect=True)
@@ -393,6 +397,18 @@ def test_refresh_replay_counts_as_second_search_but_oauth_does_not(
         "/v1/me",
         "/v1/search",
     ]
+    path = f"/api/migrations/{migration_id}/progress"
+    stats = api.get(path).json()["spotify_usage"]
+    assert stats == api.get(path).json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count == 4
+    assert stats["operations"]["oauth"] == stats["operations"]["search"] == 2
+    assert stats["after_refresh"] == 1 and stats["retries"] == 0
+    assert (
+        stats["positions"] == 3
+        and stats["processed_tracks"] == stats["unique_tracks"] == 1
+    )
+    assert stats["historical_estimate"] is None
+    assert stats["distribution"] == {"2": 1}
     assert requests[-1].headers["Authorization"] == "Bearer new-access"
     assert results(api, migration_id, playlists[0])[0]["match"]["search_attempts"] == 2
 
@@ -598,6 +614,9 @@ def test_quota_without_deadline_survives_restart_until_manual_resume(
     api.app.state.migration_worker.close()
 
     with TestClient(create_app()) as restarted:
+        stats = restarted.get(f"{url}/progress").json()["spotify_usage"]
+        assert stats["quota_exceeded"] == stats["total"] == 1
+        assert stats["rate_limited"] == 0
         assert restarted.get(url).json()["status"] == "WAITING_QUOTA"
         assert restarted.post(f"{url}/start").status_code == 409
         upstream.assert_called_once()
@@ -612,6 +631,9 @@ def test_quota_without_deadline_survives_restart_until_manual_resume(
             ]
             == "target"
         )
+        stats = restarted.get(f"{url}/progress").json()["spotify_usage"]
+        assert stats["distribution"] == {"2": 1}
+        assert stats["total"] == 2 and stats["quota_exceeded"] == 1
     assert upstream.call_count == 2
 
 
@@ -648,7 +670,9 @@ def test_rate_limit_has_one_automatic_continuation(
     assert wait_for_migration(api, migration_id, "AWAITING_REVIEW")["counts"] == {
         "MATCHED": 1
     }
-    assert upstream.call_count == 3
+    stats = api.get(f"{url}/progress").json()["spotify_usage"]
+    assert stats["rate_limited"] == 2 and stats["quota_exceeded"] == 0
+    assert stats["total"] == upstream.call_count == 3
 
 
 def test_migration_adds_matches_without_import_tables(
@@ -806,4 +830,95 @@ def test_fetch_progress_counts_positions_and_only_reports_known_total(
     assert (next_state["processed"], next_state["total"]) == (3, 5)
     assert next_state["current_track"] is None
     assert api.get("/api/migrations/999/progress").status_code == 404
+    upstream.assert_not_called()
+
+
+def test_old_attempts_are_frozen_separately_from_new_searches(
+    api: TestClient, upstream: Mock, wait_for_migration
+):
+    migration_id, _ = snapshot(api, source_track(), source_track("22"))
+    config = Config(str(ALEMBIC_INI))
+    command.downgrade(config, "0008")
+    engine = api.app.state.database_engine
+    with Session(engine) as session, session.begin():
+        session.add(
+            Match(
+                migration_id=migration_id,
+                track_id=1,
+                status="NOT_FOUND",
+                search_attempts=5,
+            )
+        )
+    command.upgrade(config, "head")
+    path = f"/api/migrations/{migration_id}"
+    old = api.get(path + "/progress").json()["spotify_usage"]
+    assert old["historical_estimate"] == 5 and old["total"] == 0
+    assert old["searches_per_track"] is None and old["distribution"] == {}
+    with Session(engine) as session, session.begin():
+        session.scalar(select(Match)).search_attempts = 1
+    upstream.side_effect = [page(wire())]
+    assert api.post(path + "/start").status_code == 202
+    wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    updated = api.get(path + "/progress").json()["spotify_usage"]
+    assert (
+        updated["historical_estimate"] == 5
+        and updated["total"] == upstream.call_count == 1
+    )
+    assert updated["distribution"] == {"1": 1}
+
+
+def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Mock):
+    """Synthetic 0008 checkpoint with the same counts as the paused migration."""
+    mid, _ = snapshot(api, *(source_track(str(n)) for n in range(2113)))
+    config = Config(str(ALEMBIC_INI))
+    command.downgrade(config, "0008")
+    engine = api.app.state.database_engine
+    deadline = time() + 3600
+    with Session(engine) as session, session.begin():
+        migration = session.get_one(Migration, mid)
+        migration.status = "WAITING_QUOTA"
+        migration.phase = "MATCHING"
+        migration.current_track_id = 988
+        migration.error_message = "spotify_quota_exceeded"
+        migration.resume_at = deadline
+        track_id = 0
+        for status, n, attempts in [
+            ("MATCHED", 482, 1),
+            ("REVIEW_REQUIRED", 225, 1),
+            ("REVIEW_REQUIRED", 185, 5),
+            ("REVIEW_REQUIRED", 7, 4),
+            ("NOT_FOUND", 87, 5),
+            ("NOT_FOUND", 1, 4),
+            ("ERROR", 1, 1),
+        ]:
+            for _ in range(n):
+                track_id += 1
+                session.add(
+                    Match(
+                        migration_id=mid,
+                        track_id=track_id,
+                        status=status,
+                        search_attempts=attempts,
+                        error_message="spotify_quota_exceeded"
+                        if status == "ERROR"
+                        else None,
+                    )
+                )
+    command.upgrade(config, "head")
+    path = f"/api/migrations/{mid}/progress"
+    data = api.get(path).json()
+    assert data["status"] == "WAITING_QUOTA" and data["phase"] == "MATCHING"
+    assert datetime.fromisoformat(data["resume_at"]).timestamp() == pytest.approx(
+        deadline, abs=1e-6, rel=0
+    )
+    assert (data["processed"], data["total"]) == (987, 2113)
+    assert data["counts"] == {
+        "MATCHED": 482,
+        "REVIEW_REQUIRED": 417,
+        "NOT_FOUND": 88,
+        "ERROR": 1,
+    }
+    stats = data["spotify_usage"]
+    assert stats["historical_estimate"] == 2100 and stats["total"] == 0
+    assert data == api.get(path).json()
     upstream.assert_not_called()

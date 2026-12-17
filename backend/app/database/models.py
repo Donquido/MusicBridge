@@ -245,3 +245,22 @@ Index(
     unique=True,
     sqlite_where=ImportItem.target_position.is_not(None),
 )
+
+
+class SpotifyUsage(Base):
+    """One aggregate per search track, or one per non-search operation."""
+
+    __tablename__ = "spotify_usage"
+    migration_id: Mapped[int] = mapped_column(
+        ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True
+    )
+    pass_number: Mapped[int] = mapped_column(primary_key=True)
+    operation: Mapped[str] = mapped_column(primary_key=True)
+    # Zero groups operations which do not have a single source track.
+    track_key: Mapped[int] = mapped_column(primary_key=True)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    retries: Mapped[int] = mapped_column(server_default="0")
+    after_refresh: Mapped[int] = mapped_column(server_default="0")
+    rate_limited: Mapped[int] = mapped_column(server_default="0")
+    quota_exceeded: Mapped[int] = mapped_column(server_default="0")
+    cache_hits: Mapped[int] = mapped_column(server_default="0")

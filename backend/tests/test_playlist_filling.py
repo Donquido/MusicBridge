@@ -256,6 +256,9 @@ def test_fills_100_plus_1_preserving_repeats_and_source_positions(
     assert journal(api)["counts"] == {"SAVED": 101}
     called = upstream.call_count
     assert api.post(IMPORT, json=payload).json()["status"] == "COMPLETED"
+    stats = api.get("/api/migrations/1/progress").json()["spotify_usage"]
+    assert stats["total"] == upstream.call_count
+    assert stats["operations"]["verify"] > 0 and stats["operations"]["write"] >= 2
     assert upstream.call_count == called
 
 
