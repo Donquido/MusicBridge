@@ -248,14 +248,12 @@ class MigrationWorker:
             )
             if migration is None:
                 return None, None
-            if (
-                migration.status == "WAITING_RATE_LIMIT"
-                and migration.resume_at is not None
-                and not migration.rate_limit_retried
-            ):
+            if migration.auto_resume_pending:
+                assert migration.resume_at is not None
                 delay = migration.resume_at - time()
                 if delay > 0:
-                    return None, delay
+                    # Re-evaluate the absolute deadline after a clock change or suspend.
+                    return None, min(delay, 60.0)
                 migration.rate_limit_retried = True
                 migration.status = migration.phase
                 migration.error_message = None

@@ -348,6 +348,7 @@ def _fill_playlist(
         row = session.get_one(Playlist, target.id)
         row.fill_snapshot_id = verified.snapshot
         row.filled_at = datetime.now(UTC).replace(tzinfo=None)
+        session.get_one(Migration, migration_id).rate_limit_retried = False
     return can_run()
 
 

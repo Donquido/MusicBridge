@@ -45,6 +45,8 @@ export interface SpotifyUsage {
 }
 
 export interface MigrationProgress {
+  quota_auto_resume?: boolean;
+  auto_resume_pending?: boolean;
   spotify_usage?: SpotifyUsage;
   id: number;
   status: string;
@@ -73,6 +75,7 @@ export interface History {
 }
 
 export interface SourceSelection {
+  quota_auto_resume: boolean;
   source_connection_id: number;
   target_connection_id: number;
   include_likes: boolean;
@@ -191,6 +194,11 @@ export const api = {
     }),
   progress: (id: number, signal: AbortSignal) =>
     request<MigrationProgress>(`/api/migrations/${id}/progress`, { signal }),
+  setQuotaAutoResume: (id: number, enabled: boolean) =>
+    post<{ quota_auto_resume: boolean; auto_resume_pending: boolean }>(
+      `/api/migrations/${id}/quota-auto-resume`,
+      { enabled },
+    ),
   migrationAction: (id: number, action: MigrationAction) =>
     post<Pick<MigrationProgress, "status" | "resume_at" | "error">>(
       `/api/migrations/${id}/${action}`,

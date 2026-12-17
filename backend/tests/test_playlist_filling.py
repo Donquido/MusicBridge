@@ -437,3 +437,40 @@ def test_incomplete_pagination_keeps_the_batch_unconfirmed_and_prevents_another_
     assert wait_for_migration(api, 1, "FAILED")["error"] == "spotify_invalid_response"
     assert [len(items) for _, items in spotify_playlist.posts] == [100]
     assert journal(api)["counts"] == {"IN_FLIGHT": 100, "PENDING": 1}
+
+
+def test_quota_on_reconciliation_resumes_without_second_post(
+    api, upstream, spotify_playlist, wait_for_migration, monkeypatch
+):
+    seed(api, [1, 2])
+    clock = Mock(return_value=1800000000.0)
+    monkeypatch.setattr("app.services.migration_worker.time", clock)
+    spotify_playlist.outcomes = ["after"]
+    interrupted = False
+
+    def respond(request):
+        nonlocal interrupted
+        if spotify_playlist.posts and not interrupted:
+            assert request.method == "GET"
+            interrupted = True
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "60"},
+                json={"error": {"reason": "QUOTA_EXCEEDED"}},
+            )
+        return spotify_playlist.respond(request)
+
+    upstream.side_effect = respond
+    assert (
+        api.post(MIGRATION + "/quota-auto-resume", json={"enabled": True}).status_code
+        == 200
+    )
+    upstream.assert_not_called()
+    assert api.post(IMPORT, json=confirmation(api)).status_code == 200
+    wait_for_migration(api, 1, "WAITING_QUOTA")
+    assert journal(api)["counts"] == {"IN_FLIGHT": 2}
+    clock.return_value += 60
+    api.app.state.migration_worker.wake()
+    wait_for_migration(api, 1, "COMPLETED")
+    assert journal(api)["counts"] == {"CONFIRMED_AFTER_ATTEMPT": 2}
+    assert spotify_playlist.posts == [(0, [track_uri(1), track_uri(2)])]

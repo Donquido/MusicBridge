@@ -186,6 +186,11 @@ test("previews one, many or all playlists and retries a saved draft without writ
   ).toBeVisible();
   const button = page.getByRole("button", { name: "Запустить поиск" });
   await expect(button).toBeDisabled();
+  const autoResume = page.getByRole("checkbox", {
+    name: /Автоматически продолжать/,
+  });
+  await expect(autoResume).not.toBeChecked();
+  await autoResume.check();
   await page.getByRole("checkbox", { name: /Утренний плейлист/ }).check();
   await expect(page.getByText("Плейлистов: 1")).toBeVisible();
   await page.getByRole("checkbox", { name: /Вечерний плейлист/ }).check();
@@ -219,6 +224,7 @@ test("previews one, many or all playlists and retries a saved draft without writ
         target_connection_id: 2,
         include_likes: true,
         copy_likes_to_playlist: true,
+        quota_auto_resume: true,
         all_playlists: true,
         playlist_ids: [],
       },

@@ -752,6 +752,7 @@ def test_worker_reads_source_and_matches_unique_tracks(
             "source_connection_id": 1,
             "target_connection_id": 2,
             "include_likes": True,
+            "quota_auto_resume": True,
         },
     ).json()
     migration_id = created["id"]
@@ -759,6 +760,7 @@ def test_worker_reads_source_and_matches_unique_tracks(
     fetch.assert_not_called()
     assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
     state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
+    assert state["options"]["quota_auto_resume"] is True
     assert state["counts"] == {"MATCHED": 1}
     (stored,) = state["collections"]
     first, second = results(api, migration_id, stored["id"])
@@ -922,3 +924,181 @@ def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Moc
     assert stats["historical_estimate"] == 2100 and stats["total"] == 0
     assert data == api.get(path).json()
     upstream.assert_not_called()
+
+
+def quota(delay: str | None = "60") -> httpx.Response:
+    return httpx.Response(
+        429,
+        headers={"Retry-After": delay} if delay is not None else {},
+        json={"error": {"reason": "QUOTA_EXCEEDED"}},
+    )
+
+
+@pytest.fixture
+def quota_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    clock = Mock(return_value=1800000000.0)
+    monkeypatch.setattr("app.services.migration_worker.time", clock)
+    return clock
+
+
+def enable_quota(api: TestClient, url: str, enabled: bool = True):
+    reply = api.post(url + "/quota-auto-resume", json={"enabled": enabled})
+    assert reply.status_code == 200
+    assert reply.json()["quota_auto_resume"] is enabled
+    return reply.json()["auto_resume_pending"]
+
+
+@pytest.mark.parametrize("restart_before", [True, False])
+def test_quota_timer_survives_restart(
+    api, upstream, wait_for_migration, quota_clock, restart_before
+):
+    mid, _ = snapshot(api, source_track(), source_track("22"))
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [page(wire()), quota(), page(wire())]
+    assert api.post(url + "/start").status_code == 202
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    old = api.get(url + "/progress").json()
+    assert not old["quota_auto_resume"] and not old["auto_resume_pending"]
+    assert old["processed"] == 1
+    assert datetime.fromisoformat(old["resume_at"]).timestamp() == quota_clock() + 60
+    assert enable_quota(api, url)
+    assert api.post(url + "/resume").status_code == 409
+    api.app.state.migration_worker.close()
+    quota_clock.return_value += 59 if restart_before else 61
+    with TestClient(create_app()) as restarted:
+        if restart_before:
+            state = restarted.get(url + "/progress").json()
+            assert (
+                state["auto_resume_pending"] and state["resume_at"] == old["resume_at"]
+            )
+            assert upstream.call_count == 2
+            quota_clock.return_value += 1
+            restarted.app.state.migration_worker.wake()
+        assert wait_for_migration(restarted, mid, "AWAITING_REVIEW")["counts"] == {
+            "MATCHED": 2
+        }
+    assert upstream.call_count == 3
+
+
+@pytest.mark.parametrize("delay", [None, "invalid", "-1", "1_0", "+0", "9" * 100])
+def test_quota_bad_deadline_requires_manual_resume(
+    api, upstream, wait_for_migration, quota_clock, delay
+):
+    mid, _ = snapshot(api, source_track())
+    url = f"/api/migrations/{mid}"
+    enable_quota(api, url)
+    upstream.side_effect = [quota(delay), page(wire())]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    state = api.get(url + "/progress").json()
+    assert state["resume_at"] is None and not state["auto_resume_pending"]
+    assert upstream.call_count == 1
+    assert api.post(url + "/resume").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == 2
+
+
+def test_repeated_quota_exhausts_retry_until_real_progress(
+    api, upstream, wait_for_migration, quota_clock
+):
+    mid, _ = snapshot(api, source_track(), source_track("22"))
+    url = f"/api/migrations/{mid}"
+    enable_quota(api, url)
+    upstream.side_effect = [
+        quota("0"),
+        quota("10"),
+        page(wire()),
+        quota("0"),
+        page(wire()),
+    ]
+    api.post(url + "/start")
+    deadline = monotonic() + 3
+    while upstream.call_count < 2:
+        assert monotonic() < deadline
+        sleep(0.01)
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    assert not enable_quota(api, url, False)
+    assert not enable_quota(api, url)
+    assert api.post(url + "/resume").status_code == 409
+    quota_clock.return_value += 10
+    assert api.post(url + "/resume").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == 5
+
+
+@pytest.mark.parametrize("action", ["pause", "cancel", "disable"])
+def test_quota_timer_respects_user_action(
+    api, upstream, wait_for_migration, quota_clock, action
+):
+    mid, _ = snapshot(api, source_track())
+    url = f"/api/migrations/{mid}"
+    enable_quota(api, url)
+    upstream.side_effect = [quota(), page(wire())]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    if action == "disable":
+        assert not enable_quota(api, url, False)
+    else:
+        assert api.post(url + "/" + action).status_code == 200
+    api.app.state.migration_worker.close()
+    quota_clock.return_value += 61
+    with TestClient(create_app()) as restarted:
+        progress = restarted.get(url + "/progress").json()
+        assert (
+            progress["status"]
+            == {"pause": "PAUSED", "cancel": "CANCELLED", "disable": "WAITING_QUOTA"}[
+                action
+            ]
+        )
+        assert not progress["auto_resume_pending"]
+        assert upstream.call_count == 1
+        if action == "cancel":
+            assert restarted.post(url + "/resume").status_code == 409
+            assert (
+                restarted.post(
+                    url + "/quota-auto-resume", json={"enabled": True}
+                ).status_code
+                == 409
+            )
+        else:
+            assert restarted.post(url + "/resume").status_code == 202
+            wait_for_migration(restarted, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == (1 if action == "cancel" else 2)
+
+
+def test_quota_timer_and_resume_share_one_worker(
+    api, upstream, wait_for_migration, quota_clock
+):
+    mid, _ = snapshot(api, source_track())
+    url = f"/api/migrations/{mid}"
+    enable_quota(api, url)
+    upstream.side_effect = [quota(), page(wire())]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    quota_clock.return_value += 60
+    barrier = Barrier(2)
+
+    def resume():
+        barrier.wait(timeout=3)
+        return api.post(url + "/resume").status_code
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(resume)
+        barrier.wait(timeout=3)
+        api.app.state.migration_worker.wake()
+        assert future.result() in (202, 409)
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == 2
+
+
+def test_each_completed_track_unlocks_one_new_quota_retry(
+    api, upstream, wait_for_migration, quota_clock
+):
+    mid, _ = snapshot(api, source_track(), source_track("22"))
+    url = f"/api/migrations/{mid}"
+    enable_quota(api, url)
+    upstream.side_effect = [quota("0"), page(wire()), quota("0"), page(wire())]
+    assert api.post(url + "/start").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == 4
+    assert all(call.args[0].method == "GET" for call in upstream.call_args_list)

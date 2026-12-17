@@ -2,6 +2,7 @@ from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 from time import sleep, time
 from urllib.parse import urlencode
@@ -22,6 +23,8 @@ TOKEN_URL = "https://accounts.spotify.com/api/token"
 API_URL = "https://api.spotify.com/v1"
 PROFILE_URL = f"{API_URL}/me"
 MAX_INLINE_RATE_LIMIT_WAIT = 5
+# Leave room for local time zone conversion at the upper end of datetime.
+MAX_RESUME_TIMESTAMP = datetime(9999, 12, 31, tzinfo=UTC).timestamp()
 LIBRARY_BATCH_SIZE = 40
 PLAYLIST_ADD_LIMIT = 100
 PLAYLIST_PAGE_LIMIT = 50
@@ -343,8 +346,12 @@ def _error_body(response: httpx.Response) -> object:
 
 
 def _retry_after(response: httpx.Response) -> int | None:
-    try:
-        seconds = int(response.headers.get("Retry-After", ""))
-    except ValueError:
+    value = response.headers.get("Retry-After", "").strip()
+    # Only decimal delay-seconds. Reject malformed or unrepresentable deadlines.
+    if not value.isascii() or not value.isdecimal():
         return None
-    return seconds if seconds >= 0 else None
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 12:
+        return None
+    seconds = int(digits)
+    return seconds if seconds + time() < MAX_RESUME_TIMESTAMP else None

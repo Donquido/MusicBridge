@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import Select, and_, func, select
 from sqlalchemy.orm import Session
 
@@ -46,6 +46,7 @@ router = APIRouter(prefix="/api/migrations", tags=["migrations"])
 class SourceSelection(BaseModel):
     source_connection_id: int = Field(gt=0)
     target_connection_id: int = Field(gt=0)
+    quota_auto_resume: StrictBool = False
     include_likes: bool = False
     copy_likes_to_playlist: bool = False
     all_playlists: bool = False
@@ -182,6 +183,35 @@ def get_migration_progress(
             raise ApiError(503, "migration_schema_unavailable")
         response.headers["Cache-Control"] = "no-store"
         return migration_progress(session, migration)
+
+
+class QuotaPreference(BaseModel):
+    enabled: StrictBool
+
+
+@router.post("/{migration_id}/quota-auto-resume")
+def set_quota_auto_resume(
+    migration_id: int, preference: QuotaPreference, request: Request
+) -> dict[str, object]:
+    worker = request.app.state.migration_worker
+    if not worker.available:
+        raise ApiError(503, "migration_schema_unavailable")
+    with worker.write() as session:
+        migration = session.get(Migration, migration_id)
+        if migration is None:
+            raise ApiError(404, "migration_not_found")
+        if migration.status in ("CANCELLED", "COMPLETED", "COMPLETED_WITH_ERRORS"):
+            raise ApiError(409, "migration_invalid_transition")
+        migration.options = {
+            **migration.options,
+            "quota_auto_resume": preference.enabled,
+        }
+        result = {
+            "quota_auto_resume": preference.enabled,
+            "auto_resume_pending": migration.auto_resume_pending,
+        }
+    worker.wake()
+    return result
 
 
 def _command(migration_id: int, action: Action, request: Request) -> dict[str, object]:

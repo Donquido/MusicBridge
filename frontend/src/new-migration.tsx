@@ -31,6 +31,7 @@ export function NewMigration({
   const [catalogFailure, setCatalogFailure] = useState("");
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [includeLikes, setLikes] = useState(false);
+  const [autoResume, setAutoResume] = useState(false);
   const [likeCopy, setLikeCopy] = useState(false);
   const [allPlaylists, setAll] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -91,6 +92,7 @@ export function NewMigration({
         const migration = await api.create({
           source_connection_id: source.id,
           target_connection_id: target.id,
+          quota_auto_resume: autoResume,
           include_likes: moveLikes,
           copy_likes_to_playlist: moveLikes && likeCopy,
           all_playlists: allPlaylists && selected.length > 0,
@@ -312,6 +314,19 @@ export function NewMigration({
             Выбери лайки или плейлисты, чтобы увидеть состав переноса.
           </p>
         )}
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={autoResume}
+            disabled={busy || Boolean(draftId)}
+            onChange={(event) => setAutoResume(event.target.checked)}
+          />
+          <span>Автоматически продолжать после исчерпания квоты Spotify</span>
+        </label>
+        <p className="muted small">
+          Если Spotify укажет время ожидания, приложение один раз повторит
+          прерванную операцию.
+        </p>
         {draftId && failure && (
           <p className="muted small">Черновик №{draftId} сохранён.</p>
         )}

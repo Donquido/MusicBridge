@@ -262,7 +262,7 @@ def run_source(
             ]
             migration = session.get_one(Migration, migration_id)
             migration.options = {
-                **options,
+                **migration.options,
                 "playlist_ids": [
                     collection.id
                     for collection in plan

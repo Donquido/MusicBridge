@@ -84,6 +84,22 @@ class Migration(Base):
     )
     completed_at: Mapped[datetime | None]
 
+    @property
+    def quota_auto_resume(self) -> bool:
+        return self.options.get("quota_auto_resume") is True
+
+    @property
+    def auto_resume_pending(self) -> bool:
+        # Share the retry budget until the current track/batch makes progress.
+        return (
+            self.resume_at is not None
+            and not self.rate_limit_retried
+            and (
+                self.status == "WAITING_RATE_LIMIT"
+                or (self.status == "WAITING_QUOTA" and self.quota_auto_resume)
+            )
+        )
+
 
 class Track(Base):
     __tablename__ = "tracks"

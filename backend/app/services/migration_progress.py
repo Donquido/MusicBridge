@@ -69,6 +69,8 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
             unique_tracks=unique_tracks,
             processed_tracks=matched_tracks,
         ),
+        "quota_auto_resume": migration.quota_auto_resume,
+        "auto_resume_pending": migration.auto_resume_pending,
         "status": migration.status,
         "phase": migration.phase,
         "error": migration.error_message,

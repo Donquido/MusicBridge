@@ -52,6 +52,26 @@ async function mockProgress(page: Page, initial: MigrationProgress = sample) {
       }
       return route.fulfill({ json: snapshot });
     }
+    if (
+      pathname === "/api/migrations/9/quota-auto-resume" &&
+      method === "POST"
+    ) {
+      const enabled = route.request().postDataJSON().enabled;
+      snapshot = {
+        ...snapshot,
+        quota_auto_resume: enabled,
+        auto_resume_pending:
+          enabled &&
+          snapshot.status === "WAITING_QUOTA" &&
+          !!snapshot.resume_at,
+      };
+      return route.fulfill({
+        json: {
+          quota_auto_resume: enabled,
+          auto_resume_pending: snapshot.auto_resume_pending,
+        },
+      });
+    }
     const action = pathname.split("/").at(-1) as MigrationAction;
     if (
       method === "POST" &&
@@ -299,5 +319,35 @@ test("separates historical estimates and measured search attempts on mobile", as
   ).toBeLessThanOrEqual(360);
   await page.reload();
   await expect(page.getByText("1,75", { exact: true })).toBeVisible();
+  expect(server.actions).toEqual([]);
+});
+
+test("persists quota scheduling without submitting resume or import", async ({
+  page,
+}) => {
+  const server = await mockProgress(page, {
+    ...sample,
+    status: "WAITING_QUOTA",
+    error: "spotify_quota_exceeded",
+    resume_at: "2099-12-17T18:14:04Z",
+  });
+  await page.goto("/#migration/9");
+  const checkbox = page.getByRole("checkbox", {
+    name: /Автоматически продолжать/,
+  });
+  await expect(checkbox).not.toBeChecked();
+  await checkbox.check();
+  await expect(page.getByText(/Вкладку можно закрыть/)).toBeVisible();
+  await page.reload();
+  await expect(checkbox).toBeChecked();
+  await expect(page.getByText(/Автоматическая попытка/)).toBeVisible();
+  await checkbox.uncheck();
+  await expect(page.getByText(/После ожидания продолжи вручную/)).toBeVisible();
+  server.update({ quota_auto_resume: true, auto_resume_pending: false });
+  await page.reload();
+  await expect(page.getByText(/Повторная попытка/)).toBeVisible();
+  server.update({ resume_at: null });
+  await page.reload();
+  await expect(page.getByText(/не указал время/)).toBeVisible();
   expect(server.actions).toEqual([]);
 });

@@ -44,8 +44,7 @@ const phases: Record<string, { label: string; unit: string }> = {
 };
 const messages: Record<string, string> = {
   WAITING_RATE_LIMIT: "Spotify ограничил частоту запросов.",
-  WAITING_QUOTA:
-    "Квота Spotify исчерпана. Для продолжения потребуется ручное действие.",
+
   WAITING_PLAYLIST_RESOLUTION:
     "Spotify не подтвердил создание плейлиста. Требуется ручное разрешение.",
 };
@@ -78,7 +77,7 @@ export function ProgressScreen({
   const [progress, setProgress] = useState<MigrationProgress | null>(null);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
-  const [action, setAction] = useState<MigrationAction | null>(null);
+  const [action, setAction] = useState<MigrationAction | "quota" | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
 
   useEffect(() => {
@@ -141,12 +140,20 @@ export function ProgressScreen({
     };
   }, [action, id, revision]);
 
-  async function send(command: MigrationAction) {
+  async function send(command: MigrationAction | "quota") {
     if (action) return;
     setActionError("");
     setConfirmCancel(false);
     setAction(command);
     try {
+      if (command === "quota") {
+        const updated = await api.setQuotaAutoResume(
+          id,
+          !progress?.quota_auto_resume,
+        );
+        setProgress((current) => current && { ...current, ...updated });
+        return;
+      }
       const updated = await api.migrationAction(id, command);
       setProgress(
         (current) =>
@@ -195,6 +202,23 @@ export function ProgressScreen({
           <ProgressDetails progress={progress} />
           <Card className="form-card">
             <h2>Управление задачей</h2>
+            {cancellable.has(progress.status) && (
+              <label className="choice">
+                <input
+                  type="checkbox"
+                  disabled={Boolean(action)}
+                  checked={
+                    action === "quota"
+                      ? !progress.quota_auto_resume
+                      : (progress.quota_auto_resume ?? false)
+                  }
+                  onChange={() => void send("quota")}
+                />
+                <span>
+                  Автоматически продолжать после исчерпания квоты Spotify
+                </span>
+              </label>
+            )}
             <div className="progress-actions">
               {(running.has(progress.status) ||
                 waiting.has(progress.status)) && (
@@ -281,6 +305,16 @@ export function ProgressScreen({
   );
 }
 
+function quotaMessage(progress: MigrationProgress) {
+  if (progress.auto_resume_pending)
+    return "Квота Spotify исчерпана. Приложение само повторит операцию один раз. Вкладку можно закрыть.";
+  if (!progress.resume_at)
+    return "Квота Spotify исчерпана. Spotify не указал время восстановления. Продолжи вручную позже.";
+  if (progress.quota_auto_resume)
+    return "Повторная попытка не сняла ограничение Spotify. После ожидания продолжи вручную.";
+  return "Квота Spotify исчерпана. После ожидания продолжи вручную.";
+}
+
 function ProgressDetails({ progress }: { progress: MigrationProgress }) {
   const stage = phases[progress.phase];
   const percent =
@@ -293,8 +327,10 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
           ? 100
           : 0;
   const message =
-    messages[progress.status] ??
-    (progress.error ? errorMessage(progress.error) : null);
+    progress.status === "WAITING_QUOTA"
+      ? quotaMessage(progress)
+      : (messages[progress.status] ??
+        (progress.error ? errorMessage(progress.error) : null));
   const current = progress.current_track;
   const importCounts = progress.import_counts;
 
@@ -347,7 +383,9 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
               {message && <p>{message}</p>}
               {progress.resume_at && (
                 <p className="small">
-                  Следующая попытка возможна с{" "}
+                  {progress.auto_resume_pending
+                    ? "Автоматическая попытка"
+                    : "Следующая попытка возможна с"}{" "}
                   <time dateTime={progress.resume_at}>
                     {dateTime.format(new Date(progress.resume_at))}
                   </time>
