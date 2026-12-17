@@ -28,7 +28,12 @@ from app.matching.search import SearchReader
 from app.providers import spotify, yandex
 from app.services.import_plan import ConfirmedImport
 from app.services.liked_import import run_liked_import
-from app.services.matching import WAIT_STATES, run_matching
+from app.services.matching import (
+    BUDGET_EXHAUSTED,
+    WAIT_STATES,
+    run_matching,
+    waiting_match,
+)
 from app.services.playlist_creation import (
     recover_playlist_creations,
     run_playlist_creation,
@@ -84,7 +89,9 @@ class MigrationWorker:
         if not Path(self.engine.url.database).is_file():
             return
         schema = inspect(self.engine)
-        if not schema.has_table("spotify_usage"):
+        if not schema.has_table("spotify_usage") or not schema.has_table(
+            "search_queue"
+        ):
             return
         try:
             columns = schema.get_columns("migrations")
@@ -154,6 +161,59 @@ class MigrationWorker:
             raise ApiError(409, "migration_already_active") from None
         self.wake()
 
+    def enable_two_pass(self, migration_id: int, defer_extended: bool) -> None:
+        # A legacy worker may still be unwinding after the pause. Never run two
+        # scheduling policies for the same in-flight request.
+        if not self.available:
+            raise ApiError(503, "migration_schema_unavailable")
+        with self.write() as session:
+            migration = session.get(Migration, migration_id)
+            if migration is None:
+                raise ApiError(404, "migration_not_found")
+            if migration.options.get("two_pass"):
+                return
+            if (
+                self._executing_id == migration_id
+                or migration.phase != "MATCHING"
+                or migration.status
+                not in {"PAUSED", "WAITING_RATE_LIMIT", "WAITING_QUOTA"}
+                or migration.confirmed_import is not None
+            ):
+                raise ApiError(409, "migration_invalid_transition")
+            migration.options = {
+                **migration.options,
+                "two_pass": True,
+                "defer_extended": defer_extended,
+            }
+            current = migration.current_track_id
+            if current is not None and not session.scalar(
+                select(Match.id).where(
+                    Match.migration_id == migration_id, Match.track_id == current
+                )
+            ):
+                session.add(
+                    Match(
+                        migration_id=migration_id,
+                        track_id=current,
+                        status="REVIEW_REQUIRED",
+                        reasons=["legacy_cursor_missing"],
+                    )
+                )
+            session.execute(
+                update(Match)
+                .where(
+                    Match.migration_id == migration_id,
+                    waiting_match(),
+                    Match.manually_selected.is_(False),
+                )
+                .values(
+                    status="REVIEW_REQUIRED",
+                    error_message=None,
+                    reasons=["legacy_cursor_missing"],
+                )
+            )
+        self.wake()
+
     def wait_for_migrations(self, migration_ids: set[int]) -> None:
         with self._idle:
             self._idle.wait_for(lambda: self._executing_id not in migration_ids)
@@ -210,6 +270,10 @@ class MigrationWorker:
                 delete(Match).where(
                     Match.migration_id == migration.id,
                     Match.status == "ERROR",
+                    Match.error_message.is_(None)
+                    | Match.error_message.not_in(
+                        [BUDGET_EXHAUSTED, "search_source_changed"]
+                    ),
                     Match.manually_selected.is_(False),
                 )
             )

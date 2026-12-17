@@ -1,3 +1,4 @@
+import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -16,7 +17,14 @@ from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
 from app.database.engine import create_database_engine
-from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
+from app.database.models import (
+    Match,
+    Migration,
+    Playlist,
+    PlaylistItem,
+    SearchQueue,
+    Track,
+)
 from app.database.queries import create_connection
 from app.main import create_app
 from app.providers import spotify, yandex
@@ -763,6 +771,9 @@ def test_worker_reads_source_and_matches_unique_tracks(
     assert api.post(f"/api/migrations/{migration_id}/start").status_code == 202
     state = wait_for_migration(api, migration_id, "AWAITING_REVIEW")
     assert state["options"]["quota_auto_resume"] is True
+    assert (
+        state["options"]["two_pass"] is True and not state["options"]["defer_extended"]
+    )
     assert state["counts"] == {"MATCHED": 1}
     (stored,) = state["collections"]
     first, second = results(api, migration_id, stored["id"])
@@ -1253,3 +1264,260 @@ def test_offline_audit_replays_complete_results_and_protects_decisions(
     locked = compare(path, mid)
     assert locked["counts"]["protected"] == 5 and not locked["changes"]
     assert upstream.call_count == 5
+
+
+def two_pass_snapshot(api: TestClient, *tracks: Track, defer=False):
+    mid, playlists = snapshot(api, *tracks)
+    with api.app.state.migration_worker.write() as session:
+        session.get_one(Migration, mid).options = {
+            "two_pass": True,
+            "defer_extended": defer,
+        }
+    return mid, playlists
+
+
+def test_defer_and_resume_extended_after_restart(api, upstream, wait_for_migration):
+    mid, playlists = two_pass_snapshot(
+        api, source_track(), source_track("22", isrc=None), defer=True
+    )
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [page(), page(wire()), page(wire())]
+    assert api.post(url + "/start").status_code == 202
+    wait_for_migration(api, mid, "PAUSED")
+    assert upstream.call_count == 2
+    assert [row["match"]["status"] for row in results(api, mid, playlists[0])] == [
+        "PENDING",
+        "MATCHED",
+    ]
+    progress = api.get(url + "/progress").json()
+    assert progress["search"]["extended_remaining"] == 1
+    assert progress["processed"] == 0 and progress["total"] == 1
+    api.app.state.migration_worker.close()
+    with TestClient(create_app()) as restarted:
+        assert restarted.post(url + "/resume").status_code == 202
+        assert wait_for_migration(restarted, mid, "AWAITING_REVIEW")["counts"] == {
+            "MATCHED": 2
+        }
+        assert restarted.get(url + "/progress").json()["spotify_usage"][
+            "search_passes"
+        ] == {"1": 2, "2": 1}
+    assert upstream.call_count == 3
+
+
+def test_two_pass_resume_same_page_after_quota(api, upstream, wait_for_migration):
+    mid, playlists = two_pass_snapshot(api, source_track())
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [
+        page(wire("other", name="Other", external_ids={})),
+        httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}}),
+        page(wire()),
+    ]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    api.app.state.migration_worker.close()
+    with TestClient(create_app()) as restarted:
+        assert restarted.post(url + "/resume").status_code == 202
+        wait_for_migration(restarted, mid, "AWAITING_REVIEW")
+        match = results(restarted, mid, playlists[0])[0]["match"]
+        assert match["search_attempts"] == 3
+        assert {candidate["id"] for candidate in match["candidates"]} == {
+            "target",
+            "other",
+        }
+    first, second, third = [item.args[0].url for item in upstream.call_args_list]
+    assert first != second == third
+
+
+@pytest.mark.parametrize("budget", [1], indirect=True)
+def test_one_attempt_distinguishes_error_from_empty_page(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(api, source_track(), source_track("22"))
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [
+        page(),
+        httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}}),
+    ]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    api.post(url + "/resume")
+    assert wait_for_migration(api, mid, "AWAITING_REVIEW")["counts"] == {
+        "NOT_FOUND": 1,
+        "ERROR": 1,
+    }
+    assert (
+        results(api, mid, playlists[0])[1]["match"]["error"]
+        == "spotify_search_budget_exhausted"
+    )
+    api.post(url + "/retry")
+    assert api.get(url).json()["status"] == "AWAITING_REVIEW"
+    assert upstream.call_count == 2
+
+
+def test_legacy_switch_keeps_completed_and_quarantines_interrupted(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = snapshot(
+        api, source_track(), source_track("22"), source_track("33")
+    )
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [
+        page(wire()),
+        httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}}),
+        page(wire()),
+    ]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    api.app.state.migration_worker.wait_for_migrations({mid})
+    assert api.get(url + "/progress").json()["search"] is None
+    assert api.post(url + "/two-pass", json={"defer_extended": True}).status_code == 200
+    api.post(url + "/resume")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    matches = [row["match"] for row in results(api, mid, playlists[0])]
+    assert [match["status"] for match in matches] == [
+        "MATCHED",
+        "REVIEW_REQUIRED",
+        "MATCHED",
+    ]
+    assert matches[1]["reasons"] == ["legacy_cursor_missing"]
+    assert upstream.call_count == 3
+
+
+@pytest.mark.skipif(
+    os.getenv("MB_SCALE_TEST") != "1", reason="Opt-in SQLite throughput test"
+)
+def test_first_pass_2113(api, upstream):
+    mid, _ = two_pass_snapshot(
+        api,
+        *(source_track(str(i), isrc=None, title=f"Song {i}") for i in range(2113)),
+        defer=True,
+    )
+    upstream.side_effect = lambda request: page()
+    url = f"/api/migrations/{mid}"
+    api.post(url + "/start")
+    deadline = monotonic() + 150
+    while monotonic() < deadline and api.get(url).json()["status"] == "MATCHING":
+        sleep(0.25)
+    state = api.get(url).json()
+    assert state["status"] == "PAUSED"
+    assert state["counts"] == {"PENDING": 2113}
+    assert (
+        upstream.call_count
+        == len({item.args[0].url for item in upstream.call_args_list})
+        == 2113
+    )
+
+
+def test_restart_after_last_primary_commit_before_pass_transition(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(api, source_track(), defer=True)
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [page(), page(wire())]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "PAUSED")
+    worker = api.app.state.migration_worker
+    worker.close()
+    # Recreate the durable state immediately before _start_extended.
+    with worker.write() as session:
+        job = session.get_one(Migration, mid)
+        job.options = {"two_pass": True}
+        job.status = "MATCHING"
+    with TestClient(create_app()) as restarted:
+        assert restarted.get(url).json()["status"] == "PAUSED"
+        restarted.post(url + "/resume")
+        wait_for_migration(restarted, mid, "AWAITING_REVIEW")
+        assert results(restarted, mid, playlists[0])[0]["match"]["search_attempts"] == 2
+    assert (
+        upstream.call_args_list[0].args[0].url != upstream.call_args_list[1].args[0].url
+    )
+
+
+def test_resume_nonzero_offset_and_merge_uri(api, upstream, wait_for_migration):
+    mid, playlists = two_pass_snapshot(
+        api, source_track(title="numb", artists=["linkin park"], album=None, isrc=None)
+    )
+    url = f"/api/migrations/{mid}"
+    item = wire("other", name="Other", external_ids={})
+    upstream.side_effect = [
+        page(item, next_page="next"),
+        page(),
+        page(),
+        httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}}),
+        page(item, wire()),
+    ]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "WAITING_QUOTA")
+    api.post(url + "/resume")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    requests = [entry.args[0].url for entry in upstream.call_args_list]
+    assert requests[-1] == requests[-2] and requests[-1].params["offset"] == "10"
+    match = results(api, mid, playlists[0])[0]["match"]
+    assert match["search_attempts"] == 5 and len(match["candidates"]) == 2
+
+
+@pytest.mark.parametrize("budget", [3], indirect=True)
+def test_second_pass_retries_cannot_reset_budget(
+    api, upstream, monkeypatch, wait_for_migration
+):
+    monkeypatch.setattr(spotify, "sleep", Mock())
+    mid, playlists = two_pass_snapshot(api, source_track())
+    upstream.side_effect = [page(), httpx.Response(503), httpx.Response(503)]
+    url = f"/api/migrations/{mid}"
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "FAILED")
+    assert (
+        results(api, mid, playlists[0])[0]["match"]["error"]
+        == "spotify_search_budget_exhausted"
+    )
+    api.post(url + "/retry")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert upstream.call_count == 3
+
+
+def test_crash_after_reserving_last_attempt_does_not_send_again(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(api, source_track(), defer=True)
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [page()]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "PAUSED")
+    worker = api.app.state.migration_worker
+    worker.close()
+    with worker.write() as session:
+        session.get_one(Migration, mid).status = "MATCHING"
+        session.scalars(select(SearchQueue)).one().attempts = 5
+    with TestClient(create_app()) as restarted:
+        restarted.post(url + "/resume")
+        wait_for_migration(restarted, mid, "AWAITING_REVIEW")
+        match = results(restarted, mid, playlists[0])[0]["match"]
+        assert match["error"] == "spotify_search_budget_exhausted"
+        assert match["search_attempts"] == 5
+    upstream.assert_called_once()
+
+
+def test_two_pass_skips_unavailable_and_manual_decisions(
+    api, upstream, wait_for_migration
+):
+    mid, _ = two_pass_snapshot(api, source_track(), source_track("22"))
+    with api.app.state.migration_worker.write() as session:
+        first, second = session.scalars(select(Track).order_by(Track.id))
+        for item in session.scalars(
+            select(PlaylistItem).where(PlaylistItem.track_id == first.id)
+        ):
+            item.available = False
+        session.add(
+            Match(
+                migration_id=mid,
+                track_id=second.id,
+                status="SKIPPED",
+                manually_selected=True,
+            )
+        )
+    api.post(f"/api/migrations/{mid}/start")
+    assert wait_for_migration(api, mid, "AWAITING_REVIEW")["counts"] == {
+        "SKIPPED": 1,
+        "UNAVAILABLE": 1,
+    }
+    upstream.assert_not_called()

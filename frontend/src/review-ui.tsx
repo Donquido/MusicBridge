@@ -25,6 +25,7 @@ export const reviewReasons: Record<string, string> = {
   version_missing: "Не хватает данных о версии",
   explicit_conflict: "Противоречивые пометки Explicit и Clean",
   source_isrc_conflict: "В Яндекс Музыке указаны разные ISRC",
+  legacy_cursor_missing: "Прежний поиск прерван без сохранённой позиции",
   explicit_unknown: "Не удалось сверить признак explicit",
   isrc_conflict: "ISRC различаются",
   same_isrc: "ISRC совпадает",

@@ -47,6 +47,7 @@ class SourceSelection(BaseModel):
     source_connection_id: int = Field(gt=0)
     target_connection_id: int = Field(gt=0)
     quota_auto_resume: StrictBool = False
+    defer_extended: StrictBool = False
     include_likes: bool = False
     copy_likes_to_playlist: bool = False
     all_playlists: bool = False
@@ -144,9 +145,12 @@ def create_migration(choice: SourceSelection, request: Request) -> dict[str, obj
             target_connection_id=choice.target_connection_id,
             status="CREATED",
             phase="FETCHING",
-            options=choice.model_dump(
-                exclude={"source_connection_id", "target_connection_id"}
-            ),
+            options={
+                "two_pass": True,
+                **choice.model_dump(
+                    exclude={"source_connection_id", "target_connection_id"}
+                ),
+            },
         )
         session.add(migration)
         session.flush()
@@ -183,6 +187,20 @@ def get_migration_progress(
             raise ApiError(503, "migration_schema_unavailable")
         response.headers["Cache-Control"] = "no-store"
         return migration_progress(session, migration)
+
+
+class TwoPassPreference(BaseModel):
+    defer_extended: StrictBool
+
+
+@router.post("/{migration_id}/two-pass")
+def enable_two_pass(
+    migration_id: int, preference: TwoPassPreference, request: Request
+) -> dict[str, object]:
+    request.app.state.migration_worker.enable_two_pass(
+        migration_id, preference.defer_extended
+    )
+    return get_migration(migration_id, request)
 
 
 class QuotaPreference(BaseModel):
@@ -520,7 +538,7 @@ def _filter_tracks(rows: Select, status: TrackFilter, query: str | None) -> Sele
     if status == "attention":
         rows = rows.where(Match.status.in_(REVIEW_STATUSES))
     elif status == "PENDING":
-        rows = rows.where(Match.id.is_(None))
+        rows = rows.where(Match.id.is_(None) | (Match.status == "PENDING"))
     elif status != "all":
         rows = rows.where(Match.status == status)
     if query and (needle := query.strip().casefold()):

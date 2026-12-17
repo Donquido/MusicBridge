@@ -77,7 +77,9 @@ export function ProgressScreen({
   const [progress, setProgress] = useState<MigrationProgress | null>(null);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
-  const [action, setAction] = useState<MigrationAction | "quota" | null>(null);
+  const [action, setAction] = useState<
+    MigrationAction | "quota" | "two-pass" | null
+  >(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
 
   useEffect(() => {
@@ -140,12 +142,16 @@ export function ProgressScreen({
     };
   }, [action, id, revision]);
 
-  async function send(command: MigrationAction | "quota") {
+  async function send(command: MigrationAction | "quota" | "two-pass") {
     if (action) return;
     setActionError("");
     setConfirmCancel(false);
     setAction(command);
     try {
+      if (command === "two-pass") {
+        await api.enableTwoPass(id);
+        return;
+      }
       if (command === "quota") {
         const updated = await api.setQuotaAutoResume(
           id,
@@ -202,6 +208,26 @@ export function ProgressScreen({
           <ProgressDetails progress={progress} />
           <Card className="form-card">
             <h2>Управление задачей</h2>
+            {progress.search === null &&
+              progress.phase === "MATCHING" &&
+              ["PAUSED", "WAITING_RATE_LIMIT", "WAITING_QUOTA"].includes(
+                progress.status,
+              ) && (
+                <>
+                  <p>
+                    Можно переключить оставшиеся треки на два прохода с паузой
+                    перед расширенным поиском. Готовые решения сохранятся. Треки
+                    с прерванным поиском потребуют ручной проверки. Вернуться к
+                    прежнему режиму нельзя.
+                  </p>
+                  <Button
+                    disabled={!!action}
+                    onClick={() => void send("two-pass")}
+                  >
+                    Перейти на два прохода
+                  </Button>
+                </>
+              )}
             {cancellable.has(progress.status) && (
               <label className="choice">
                 <input
@@ -247,7 +273,8 @@ export function ProgressScreen({
               )}
               {(progress.status === "FAILED" ||
                 (progress.status === "AWAITING_REVIEW" &&
-                  progress.counts.ERROR > 0)) && (
+                  progress.counts.ERROR >
+                    (progress.search?.exhausted ?? 0))) && (
                 <Button
                   disabled={Boolean(action)}
                   onClick={() => void send("retry")}
@@ -344,6 +371,34 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
           </div>
           <MigrationStatus status={progress.status} />
         </div>
+        {progress.search && (
+          <>
+            <p>
+              Проход {progress.search.pass_number} из 2 ·{" "}
+              {progress.search.pass_number === 1
+                ? "Основной поиск"
+                : "Расширенный поиск"}
+            </p>
+            <p>
+              Ожидают расширенного поиска{" "}
+              {number.format(progress.search.extended_remaining)}
+            </p>
+            {progress.search.deferred &&
+              progress.status === "PAUSED" &&
+              progress.search.pass_number === 2 && (
+                <p>
+                  Расширенный поиск на паузе. Нажми «Продолжить», чтобы
+                  запустить его.
+                </p>
+              )}
+            {progress.search.exhausted > 0 && (
+              <p>
+                Исчерпали лимит попыток из-за ошибок{" "}
+                {number.format(progress.search.exhausted)}
+              </p>
+            )}
+          </>
+        )}
         <div className="progress-numbers">
           <div>
             <p className="muted small">{stage?.unit ?? "Позиции"}</p>
@@ -436,6 +491,12 @@ function SpotifyStats({ usage }: { usage: SpotifyUsage }) {
   return (
     <Card className="form-card">
       <h2>Запросы к Spotify</h2>
+      {usage.search_passes?.["1"] !== undefined && (
+        <p>
+          Первый проход · {number.format(usage.search_passes["1"] ?? 0)} ·
+          Второй проход · {number.format(usage.search_passes["2"] ?? 0)}
+        </p>
+      )}
       <p className="muted small">
         Обработано уникальных треков {number.format(usage.processed_tracks)} из{" "}
         {number.format(usage.unique_tracks)} · Позиций в коллекциях{" "}

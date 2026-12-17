@@ -52,6 +52,19 @@ async function mockProgress(page: Page, initial: MigrationProgress = sample) {
       }
       return route.fulfill({ json: snapshot });
     }
+    if (pathname === "/api/migrations/9/two-pass" && method === "POST") {
+      expect(route.request().postDataJSON()).toEqual({ defer_extended: true });
+      snapshot = {
+        ...snapshot,
+        search: {
+          pass_number: 1,
+          extended_remaining: 0,
+          deferred: true,
+          exhausted: 0,
+        },
+      };
+      return route.fulfill({ json: snapshot });
+    }
     if (
       pathname === "/api/migrations/9/quota-auto-resume" &&
       method === "POST"
@@ -350,4 +363,30 @@ test("persists quota scheduling without submitting resume or import", async ({
   await page.reload();
   await expect(page.getByText(/не указал время/)).toBeVisible();
   expect(server.actions).toEqual([]);
+});
+
+test("switches legacy search explicitly and shows deferred progress", async ({
+  page,
+}) => {
+  const server = await mockProgress(page, {
+    ...sample,
+    status: "PAUSED",
+    search: null,
+  });
+  await page.goto("/#migration/9");
+  await page.getByRole("button", { name: "Перейти на два прохода" }).click();
+  await expect(page.getByText(/Проход 1 из 2/)).toBeVisible();
+  server.update({
+    search: {
+      pass_number: 2,
+      extended_remaining: 3,
+      deferred: true,
+      exhausted: 1,
+    },
+  });
+  await page.reload();
+  await expect(page.getByText(/Расширенный поиск на паузе/)).toBeVisible();
+  await expect(
+    page.getByText(/Исчерпали лимит попыток из-за ошибок 1/),
+  ).toBeVisible();
 });

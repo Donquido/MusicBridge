@@ -3,9 +3,16 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
+from app.database.models import (
+    Match,
+    Migration,
+    Playlist,
+    PlaylistItem,
+    SearchQueue,
+    Track,
+)
 from app.services.import_report import build_report
-from app.services.matching import pending_count
+from app.services.matching import BUDGET_EXHAUSTED, _pending_ids, pending_count
 from app.services.spotify_usage import usage_summary
 
 
@@ -27,7 +34,36 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
             func.count(PlaylistItem.id), func.count(PlaylistItem.track_id.distinct())
         )
     ).one()
-    matched_tracks = unique_tracks - pending_count(session, migration.id)
+    remaining = pending_count(session, migration.id)
+    matched_tracks = unique_tracks - remaining
+    search = None
+    if migration.options.get("two_pass") and migration.phase == "MATCHING":
+        queued = (
+            session.scalar(
+                select(func.count())
+                .select_from(SearchQueue)
+                .where(
+                    SearchQueue.migration_id == migration.id,
+                    SearchQueue.pass_number == 2,
+                    SearchQueue.track_id.in_(_pending_ids(migration.id)),
+                )
+            )
+            or 0
+        )
+        search = {
+            "pass_number": 2 if migration.options.get("extended_started") else 1,
+            "extended_remaining": queued,
+            "deferred": migration.options.get("defer_extended", False),
+            "exhausted": session.scalar(
+                select(func.count())
+                .select_from(Match)
+                .where(
+                    Match.migration_id == migration.id,
+                    Match.error_message == BUDGET_EXHAUSTED,
+                )
+            ),
+        }
+
     import_counts = None
     if migration.phase == "FETCHING":
         processed = positions
@@ -50,6 +86,11 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
     else:
         total = unique_tracks
         processed = matched_tracks
+        if search and search["pass_number"] == 1:
+            processed = min(total, matched_tracks + search["extended_remaining"])
+        elif search:
+            total = max(remaining, migration.options["extended_total"])
+            processed = total - remaining
 
     track = None
     if migration.current_track_id is not None:
@@ -63,6 +104,7 @@ def migration_progress(session: Session, migration: Migration) -> dict[str, obje
 
     return {
         "id": migration.id,
+        "search": search,
         "spotify_usage": dict(
             usage_summary(session, migration.id),
             positions=positions,

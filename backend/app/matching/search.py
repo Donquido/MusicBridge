@@ -1,9 +1,9 @@
-from collections import deque
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Protocol
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.matching.normalizer import normalize_track
 from app.matching.scorer import (
@@ -16,7 +16,7 @@ from app.matching.scorer import (
     classify_matches,
 )
 from app.providers.spotify import RequestBudget, SpotifyError
-from app.providers.spotify_search import SearchResult, SpotifyTrack
+from app.providers.spotify_search import SearchResult, SpotifyTrack, TrackPage
 
 _PAGE_SIZE = 10
 _MAX_OFFSET = 1000
@@ -90,6 +90,69 @@ def _assess(
     return classify_matches(source, candidates, thresholds=thresholds)
 
 
+class SearchCursor(BaseModel):
+    # Store indices, not search strings. Never replay a different query at a
+    # saved index if source metadata or query generation has changed.
+    fingerprint: str
+    pages: list[tuple[int, int]]
+    tracks: dict[str, SpotifyTrack] = Field(default_factory=dict)
+
+    @classmethod
+    def start(cls, queries: list[str]) -> "SearchCursor":
+        return cls(
+            fingerprint=sha256(repr(queries).encode()).hexdigest(),
+            pages=[(i, 0) for i in range(len(queries))],
+        )
+
+
+def read_page(
+    reader: SearchReader, query: str, offset: int, budget: RequestBudget
+) -> TrackPage:
+    response = reader.get(
+        "/search",
+        {"q": query, "type": "track", "limit": str(_PAGE_SIZE), "offset": str(offset)},
+        budget=budget,
+    )
+    try:
+        return SearchResult.model_validate_json(response.content).tracks
+    except ValidationError:
+        raise SpotifyError(502, "spotify_invalid_response") from None
+
+
+def search_page(
+    reader: SearchReader,
+    source: MatchTrack,
+    queries: list[str],
+    cursor: SearchCursor,
+    budget: RequestBudget,
+    thresholds: MatchThresholds,
+) -> MatchResult:
+    """Consume only a completed page. An interrupted page stays at the head."""
+    if cursor.pages:
+        index, offset = cursor.pages[0]
+        page = read_page(reader, queries[index], offset, budget)
+        cursor.pages.pop(0)
+        seen = {
+            item.uri or f"spotify:track:{key}" for key, item in cursor.tracks.items()
+        }
+        for track in page.items:
+            if not track.id:
+                continue
+            uri = track.uri or f"spotify:track:{track.id}"
+            if uri not in seen:
+                seen.add(uri)
+                cursor.tracks.setdefault(track.id, track)
+        if page.next and offset + _PAGE_SIZE <= _MAX_OFFSET:
+            cursor.pages.append((index, offset + _PAGE_SIZE))
+    result = _assess(source, cursor.tracks, thresholds)
+    if result.status == MatchStatus.MATCHED or (
+        result.status == MatchStatus.REVIEW_REQUIRED
+        and (result.reasons == ("explicit_unknown",) or source.conflicts)
+    ):
+        cursor.pages.clear()
+    return result
+
+
 def search_candidates(
     reader: SearchReader,
     source: MatchTrack,
@@ -98,54 +161,19 @@ def search_candidates(
     thresholds: MatchThresholds,
     query: str | None = None,
 ) -> SearchOutcome:
-    """Search successive variants, sharing one HTTP budget across pages and retries."""
+    """Legacy and manual searches run all pages for a single track."""
     budget = RequestBudget(max_attempts)
-    # Explore each query's first page before spending budget on more of the same query.
-    queries = (query,) if query is not None else _queries(source)
-    pages = deque((variant, 0) for variant in queries)
-    tracks: dict[str, SpotifyTrack] = {}
-    seen_uris: set[str] = set()
-    assessment = _assess(source, tracks, thresholds)
+    queries = [query] if query is not None else _queries(source)
+    cursor = SearchCursor.start(queries)
+    result = _assess(source, {}, thresholds)
     error = None
-    while pages and budget.remaining > 0:
-        query, offset = pages.popleft()
+    while cursor.pages and budget.remaining > 0:
         try:
-            response = reader.get(
-                "/search",
-                {
-                    "q": query,
-                    "type": "track",
-                    "limit": str(_PAGE_SIZE),
-                    "offset": str(offset),
-                },
-                budget=budget,
-            )
-            page = SearchResult.model_validate_json(response.content).tracks
+            result = search_page(reader, source, queries, cursor, budget, thresholds)
         except SpotifyError as exc:
             error = exc
+            result = MatchResult(
+                MatchStatus.ERROR, result.candidates, lookup_error=exc.code
+            )
             break
-        except ValidationError:
-            error = SpotifyError(502, "spotify_invalid_response")
-            break
-
-        for track in page.items:
-            if not track.id:
-                continue
-            uri = track.uri or f"spotify:track:{track.id}"
-            if uri not in seen_uris:
-                seen_uris.add(uri)
-                tracks.setdefault(track.id, track)
-        assessment = _assess(source, tracks, thresholds)
-        if assessment.status == MatchStatus.MATCHED or (
-            assessment.status == MatchStatus.REVIEW_REQUIRED
-            and (assessment.reasons == ("explicit_unknown",) or source.conflicts)
-        ):
-            break
-        if page.next and offset + _PAGE_SIZE <= _MAX_OFFSET:
-            pages.append((query, offset + _PAGE_SIZE))
-
-    if error is not None:
-        assessment = MatchResult(
-            MatchStatus.ERROR, assessment.candidates, lookup_error=error.code
-        )
-    return SearchOutcome(assessment, tracks, max_attempts - budget.remaining, error)
+    return SearchOutcome(result, cursor.tracks, max_attempts - budget.remaining, error)

@@ -280,3 +280,16 @@ class SpotifyUsage(Base):
     rate_limited: Mapped[int] = mapped_column(server_default="0")
     quota_exceeded: Mapped[int] = mapped_column(server_default="0")
     cache_hits: Mapped[int] = mapped_column(server_default="0")
+
+
+class SearchQueue(Base):
+    __tablename__ = "search_queue"
+
+    migration_id: Mapped[int] = mapped_column(
+        ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True
+    )
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id"), primary_key=True)
+    pass_number: Mapped[int]
+    attempts: Mapped[int]
+    cursor: Mapped[dict[str, Any]] = mapped_column(JSON)
+    last_error: Mapped[str | None]

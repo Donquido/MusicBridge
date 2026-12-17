@@ -7,16 +7,32 @@ from sqlalchemy import Engine, Select, func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
+from app.database.models import (
+    Match,
+    Migration,
+    Playlist,
+    PlaylistItem,
+    SearchQueue,
+    Track,
+)
 from app.matching.normalizer import normalize_track
 from app.matching.scorer import (
     CandidateAssessment,
+    MatchResult,
     MatchStatus,
     MatchThresholds,
     MatchTrack,
 )
-from app.matching.search import SearchOutcome, SearchReader, search_candidates
-from app.providers.spotify import SpotifyError
+from app.matching.search import (
+    SearchCursor,
+    SearchOutcome,
+    SearchReader,
+    _assess,
+    _queries,
+    search_candidates,
+    search_page,
+)
+from app.providers.spotify import RequestBudget, SpotifyError
 from app.providers.spotify_search import SpotifyTrack
 from app.services.spotify_usage import meter_spotify
 
@@ -28,6 +44,9 @@ WAIT_STATES = {
 }
 
 
+BUDGET_EXHAUSTED = "spotify_search_budget_exhausted"
+
+
 def waiting_match():
     return (Match.status == "ERROR") & Match.error_message.in_(WAIT_STATES)
 
@@ -35,7 +54,11 @@ def waiting_match():
 def _pending_ids(migration_id: int) -> Select[tuple[int]]:
     saved = select(Match.track_id).where(
         Match.migration_id == migration_id,
-        Match.error_message.is_(None) | ~waiting_match(),
+        Match.manually_selected
+        | (
+            (Match.status != "PENDING")
+            & (Match.error_message.is_(None) | ~waiting_match())
+        ),
     )
     return (
         select(Track.id)
@@ -158,22 +181,165 @@ def outcome_fields(outcome: SearchOutcome) -> MatchFields:
 
 
 def _save_outcome(
-    session: Session, migration_id: int, track_id: int, outcome: SearchOutcome
+    session: Session,
+    migration_id: int,
+    track_id: int,
+    outcome: SearchOutcome,
+    *,
+    provisional: bool = False,
 ) -> None:
     fields = outcome_fields(outcome)
     statement = insert(Match).values(
         migration_id=migration_id,
         track_id=track_id,
         manually_selected=False,
-        **fields,
+        **{**fields, "status": "PENDING" if provisional else fields["status"]},
     )
     session.execute(
         statement.on_conflict_do_update(
             index_elements=["migration_id", "track_id"],
             set_={field: statement.excluded[field] for field in fields},
-            where=waiting_match() & Match.manually_selected.is_(False),
+            where=(waiting_match() | (Match.status == "PENDING"))
+            & Match.manually_selected.is_(False),
         )
     )
+
+
+def _next_batch(
+    session: Session, migration_id: int, two_pass: bool
+) -> tuple[int, list[Track]]:
+    pending = _pending_ids(migration_id)
+    extended = select(SearchQueue.track_id).where(
+        SearchQueue.migration_id == migration_id, SearchQueue.pass_number == 2
+    )
+    primary = pending.where(Track.id.not_in(extended)) if two_pass else pending
+    query = select(Track)
+    if two_pass:
+        current = session.get_one(Migration, migration_id).current_track_id
+        if current is not None:
+            query = query.order_by((Track.id == current).desc())
+    query = query.order_by(Track.id).limit(_BATCH_SIZE)
+    tracks = list(session.scalars(query.where(Track.id.in_(primary))))
+    if tracks or not two_pass:
+        return 1, tracks
+    return 2, list(
+        session.scalars(query.where(Track.id.in_(pending), Track.id.in_(extended)))
+    )
+
+
+def _start_extended(session: Session, migration_id: int) -> bool:
+    migration = session.get_one(Migration, migration_id)
+    if migration.status != "MATCHING":
+        return False
+    if not migration.options.get("extended_started"):
+        migration.options = {
+            **migration.options,
+            "extended_started": True,
+            "extended_total": pending_count(session, migration_id),
+        }
+        if migration.options.get("defer_extended"):
+            migration.current_track_id = None
+            migration.status = "PAUSED"
+            return False
+    return True
+
+
+def _queued_page(
+    engine: Engine,
+    reader: SearchReader,
+    migration_id: int,
+    track: Track,
+    pass_number: int,
+    max_attempts: int,
+    thresholds: MatchThresholds,
+    write: Callable[[], AbstractContextManager[Session]],
+    record_stop: Callable[[Session, SpotifyError], None],
+) -> bool:
+    source = source_track(track)
+    queries = _queries(source)
+    initial = SearchCursor.start(queries)
+    key = (migration_id, track.id)
+    with Session(engine) as session:
+        available = session.scalar(
+            select(PlaylistItem.id)
+            .join(Playlist)
+            .where(
+                Playlist.migration_id == migration_id,
+                PlaylistItem.track_id == track.id,
+                PlaylistItem.available.is_(True),
+            )
+            .limit(1)
+        )
+        saved = session.get(SearchQueue, key)
+        cursor = SearchCursor.model_validate(saved.cursor) if saved else initial
+        spent = saved.attempts if saved else 0
+
+    # Reserve each HTTP attempt before sending, including inline retries and
+    # OAuth replay. A crash may cost one slot, but cannot reset the limit.
+    def reserve() -> None:
+        with write() as session:
+            row = session.get(SearchQueue, key)
+            if row is None:
+                row = SearchQueue(
+                    migration_id=migration_id,
+                    track_id=track.id,
+                    pass_number=pass_number,
+                    attempts=0,
+                    cursor=cursor.model_dump(mode="json"),
+                )
+                session.add(row)
+            row.attempts += 1
+
+    budget = RequestBudget(max(0, max_attempts - spent), before_attempt=reserve)
+    error = None
+    stop = False
+    try:
+        if cursor.fingerprint != initial.fingerprint:
+            raise SpotifyError(409, "search_source_changed")
+        if not budget.remaining:
+            raise SpotifyError(409, BUDGET_EXHAUSTED)
+        if available is None:
+            cursor.pages.clear()
+            result = MatchResult(MatchStatus.UNAVAILABLE, (), reasons=("unavailable",))
+        else:
+            with meter_spotify(
+                engine, migration_id, track_key=track.id, pass_number=pass_number
+            ):
+                result = search_page(
+                    reader, source, queries, cursor, budget, thresholds
+                )
+    except SpotifyError as exc:
+        error = exc
+        stop = exc.status_code in {401, 403, 429} or exc.status_code >= 500
+        reason = exc.code if budget.remaining else BUDGET_EXHAUSTED
+        result = MatchResult(
+            MatchStatus.ERROR,
+            _assess(source, cursor.tracks, thresholds).candidates,
+            lookup_error=reason,
+        )
+    attempts = max(spent, max_attempts - budget.remaining)
+    provisional = bool(not error and cursor.pages and budget.remaining)
+    outcome = SearchOutcome(result, cursor.tracks, attempts, error)
+    with write() as session:
+        row = session.get(SearchQueue, key)
+        if provisional or (
+            error and budget.remaining and error.code != "search_source_changed"
+        ):
+            if row is None:
+                row = SearchQueue(migration_id=migration_id, track_id=track.id)
+                session.add(row)
+            row.pass_number = pass_number if error else 2
+            row.attempts = attempts
+            row.cursor = cursor.model_dump(mode="json")
+            row.last_error = error.code if error else None
+        elif row is not None:
+            session.delete(row)
+        _save_outcome(session, migration_id, track.id, outcome, provisional=provisional)
+        if not error or error.code not in WAIT_STATES:
+            session.get_one(Migration, migration_id).rate_limit_retried = False
+        if error and stop:
+            record_stop(session, error)
+    return not stop
 
 
 def run_matching(
@@ -187,20 +353,36 @@ def run_matching(
     write: Callable[[], AbstractContextManager[Session]],
     record_stop: Callable[[Session, SpotifyError], None],
 ) -> bool:
+    with Session(engine) as session:
+        two_pass = session.get_one(Migration, migration_id).options.get(
+            "two_pass", False
+        )
     while True:
         with Session(engine) as session:
-            tracks = session.scalars(
-                select(Track)
-                .where(Track.id.in_(_pending_ids(migration_id)))
-                .order_by(Track.id)
-                .limit(_BATCH_SIZE)
-            ).all()
+            pass_number, tracks = _next_batch(session, migration_id, two_pass)
         if not tracks:
             return True
-
+        if pass_number == 2:
+            with write() as session:
+                if not _start_extended(session, migration_id):
+                    return False
         for track in tracks:
             if not begin_track(track.id):
                 return False
+            if two_pass:
+                if not _queued_page(
+                    engine,
+                    reader,
+                    migration_id,
+                    track,
+                    pass_number,
+                    max_attempts,
+                    thresholds,
+                    write,
+                    record_stop,
+                ):
+                    return False
+                continue
             with meter_spotify(engine, migration_id, track_key=track.id):
                 outcome = search_candidates(
                     reader,

@@ -435,7 +435,7 @@ def test_full_cleanup_preserves_schema_and_invalidates_pending_oauth(
             session.connection()
             .exec_driver_sql("SELECT version_num FROM alembic_version")
             .scalar_one()
-            == "0009"
+            == "0010"
         )
     upstream.assert_not_called()
 

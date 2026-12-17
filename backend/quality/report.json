@@ -107,5 +107,111 @@
       },
       "total": 120
     }
+  },
+  "two_pass": {
+    "holdout": {
+      "attempt_distribution": {
+        "1": 36,
+        "2": 15,
+        "3": 10,
+        "5": 59
+      },
+      "auto_match_coverage": 0.5083333333333333,
+      "auto_matches": 61,
+      "category_counts": {
+        "alias": 10,
+        "ambiguity": 10,
+        "collaboration": 10,
+        "compilation": 10,
+        "international": 60,
+        "live": 10,
+        "long_tail": 80,
+        "missing_in_spotify": 30,
+        "original": 10,
+        "popular": 40,
+        "remastered": 10,
+        "remix": 10,
+        "russian": 60,
+        "unavailable": 10
+      },
+      "correct_auto_matches": 60,
+      "false_positive_count": 1,
+      "false_positives": [
+        {
+          "accepted_target_ids": [],
+          "annotation": "В каталоге другой дубль с той же видимой карточкой. ISRC нет с обеих сторон.",
+          "case_id": "holdout-120",
+          "selected_id": "H00120Bxxxxxxxxxxxxxxx",
+          "title": "Ключи в коридоре"
+        }
+      ],
+      "first_pass_requests": 120,
+      "precision": 0.9836065573770492,
+      "precision_target_met": true,
+      "requests_per_track": 3.26,
+      "review_share": 0.24166666666666667,
+      "search_requests": 391,
+      "second_pass_requests": 271,
+      "status_counts": {
+        "ERROR": 0,
+        "MATCHED": 61,
+        "NOT_FOUND": 20,
+        "REVIEW_REQUIRED": 29,
+        "UNAVAILABLE": 10
+      },
+      "total": 120
+    },
+    "tuning": {
+      "attempt_distribution": {
+        "1": 36,
+        "2": 15,
+        "3": 10,
+        "5": 59
+      },
+      "auto_match_coverage": 0.5083333333333333,
+      "auto_matches": 61,
+      "category_counts": {
+        "alias": 10,
+        "ambiguity": 10,
+        "collaboration": 10,
+        "compilation": 10,
+        "international": 60,
+        "live": 10,
+        "long_tail": 80,
+        "missing_in_spotify": 30,
+        "original": 10,
+        "popular": 40,
+        "remastered": 10,
+        "remix": 10,
+        "russian": 60,
+        "unavailable": 10
+      },
+      "correct_auto_matches": 60,
+      "false_positive_count": 1,
+      "false_positives": [
+        {
+          "accepted_target_ids": [],
+          "annotation": "В каталоге другой дубль с той же видимой карточкой. ISRC нет с обеих сторон.",
+          "case_id": "tuning-120",
+          "selected_id": "T00120Bxxxxxxxxxxxxxxx",
+          "title": "Второй след"
+        }
+      ],
+      "first_pass_requests": 120,
+      "precision": 0.9836065573770492,
+      "precision_target_met": true,
+      "requests_per_track": 3.26,
+      "review_share": 0.24166666666666667,
+      "search_requests": 391,
+      "second_pass_requests": 271,
+      "status_counts": {
+        "ERROR": 0,
+        "MATCHED": 61,
+        "NOT_FOUND": 20,
+        "REVIEW_REQUIRED": 29,
+        "UNAVAILABLE": 10
+      },
+      "total": 120
+    }
   }
 }

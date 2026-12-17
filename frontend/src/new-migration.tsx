@@ -31,6 +31,7 @@ export function NewMigration({
   const [catalogFailure, setCatalogFailure] = useState("");
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [includeLikes, setLikes] = useState(false);
+  const [deferExtended, setDeferExtended] = useState(false);
   const [autoResume, setAutoResume] = useState(false);
   const [likeCopy, setLikeCopy] = useState(false);
   const [allPlaylists, setAll] = useState(false);
@@ -93,6 +94,7 @@ export function NewMigration({
           source_connection_id: source.id,
           target_connection_id: target.id,
           quota_auto_resume: autoResume,
+          defer_extended: deferExtended,
           include_likes: moveLikes,
           copy_likes_to_playlist: moveLikes && likeCopy,
           all_playlists: allPlaylists && selected.length > 0,
@@ -314,6 +316,19 @@ export function NewMigration({
             Выбери лайки или плейлисты, чтобы увидеть состав переноса.
           </p>
         )}
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={deferExtended}
+            disabled={busy || Boolean(draftId)}
+            onChange={(event) => setDeferExtended(event.target.checked)}
+          />
+          <span>Сделать паузу перед расширенным поиском</span>
+        </label>
+        <p className="muted small">
+          Сначала проверим каждый уникальный трек одним запросом. Во втором
+          проходе попробуем другие варианты для нерешённых треков.
+        </p>
         <label className="choice">
           <input
             type="checkbox"

@@ -10,7 +10,13 @@ from pydantic import BaseModel
 
 from app.matching.normalizer import normalize_track
 from app.matching.scorer import MatchStatus, MatchThresholds, MatchTrack
-from app.matching.search import search_candidates
+from app.matching.search import (
+    SearchCursor,
+    SearchOutcome,
+    _queries,
+    search_candidates,
+    search_page,
+)
 from app.providers.spotify import RequestBudget
 
 Split = Literal["tuning", "holdout"]
@@ -87,31 +93,69 @@ def validate_split(tuning: Sequence[Case], holdout: Sequence[Case]) -> None:
         raise ValueError("Versions of the same recording group must stay in one split")
 
 
-def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, object]:
+def _source(raw: Source) -> MatchTrack:
+    return MatchTrack(
+        normalize_track(
+            title=raw.title,
+            artists=raw.artists,
+            duration=raw.duration_ms,
+            explicit=raw.explicit,
+        ),
+        album=raw.album,
+        isrc=raw.isrc,
+    )
+
+
+def _two_pass(
+    cases: Sequence[Case], thresholds: MatchThresholds
+) -> tuple[list[SearchOutcome], int]:
+    # Finish every primary lookup before replaying extended pages.
+    rows = []
+    primary = 0
+    for case in cases:
+        source = _source(case.source)
+        reader = FixtureReader(case)
+        budget = RequestBudget(FROZEN_SEARCH_ATTEMPTS)
+        queries = _queries(source)
+        cursor = SearchCursor.start(queries)
+        result = search_page(reader, source, queries, cursor, budget, thresholds)
+        primary += FROZEN_SEARCH_ATTEMPTS - budget.remaining
+        rows.append((reader, source, queries, cursor, budget, result))
+    outcomes = []
+    for reader, source, queries, cursor, budget, result in rows:
+        while cursor.pages and budget.remaining:
+            result = search_page(reader, source, queries, cursor, budget, thresholds)
+        outcomes.append(
+            SearchOutcome(
+                result, cursor.tracks, FROZEN_SEARCH_ATTEMPTS - budget.remaining
+            )
+        )
+    return outcomes, primary
+
+
+def evaluate(
+    cases: Sequence[Case], thresholds: MatchThresholds, *, two_pass: bool = False
+) -> dict[str, object]:
+    if two_pass:
+        outcomes, primary = _two_pass(cases, thresholds)
+    else:
+        outcomes = [
+            search_candidates(
+                FixtureReader(case),
+                _source(case.source),
+                max_attempts=FROZEN_SEARCH_ATTEMPTS,
+                thresholds=thresholds,
+            )
+            for case in cases
+        ]
     statuses = Counter({status.value: 0 for status in MatchStatus})
     categories = Counter(category for case in cases for category in case.categories)
     correct = 0
     search_requests = 0
     distribution: Counter[int] = Counter()
     false_positives = []
-    for case in cases:
+    for case, outcome in zip(cases, outcomes, strict=True):
         raw = case.source
-        source = MatchTrack(
-            normalize_track(
-                title=raw.title,
-                artists=raw.artists,
-                duration=raw.duration_ms,
-                explicit=raw.explicit,
-            ),
-            album=raw.album,
-            isrc=raw.isrc,
-        )
-        outcome = search_candidates(
-            FixtureReader(case),
-            source,
-            max_attempts=FROZEN_SEARCH_ATTEMPTS,
-            thresholds=thresholds,
-        )
         result = outcome.match
         statuses[result.status.value] += 1
         search_requests += outcome.attempts
@@ -133,6 +177,14 @@ def evaluate(cases: Sequence[Case], thresholds: MatchThresholds) -> dict[str, ob
     automatic = statuses[MatchStatus.MATCHED.value]
     precision = correct / automatic if automatic else None
     return {
+        **(
+            {
+                "first_pass_requests": primary,
+                "second_pass_requests": search_requests - primary,
+            }
+            if two_pass
+            else {}
+        ),
         "total": len(cases),
         "correct_auto_matches": correct,
         "auto_matches": automatic,
@@ -167,6 +219,10 @@ def build_report(
             "review_threshold": thresholds.review,
             "max_search_attempts": FROZEN_SEARCH_ATTEMPTS,
             "precision_target": TARGET_PRECISION,
+        },
+        "two_pass": {
+            split: evaluate(rows, thresholds, two_pass=True)
+            for split, rows in cases.items()
         },
         "splits": {split: evaluate(rows, thresholds) for split, rows in cases.items()},
     }

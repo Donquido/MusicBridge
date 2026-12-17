@@ -191,6 +191,7 @@ test("previews one, many or all playlists and retries a saved draft without writ
   });
   await expect(autoResume).not.toBeChecked();
   await autoResume.check();
+  await page.getByLabel("Сделать паузу перед расширенным поиском").check();
   await page.getByRole("checkbox", { name: /Утренний плейлист/ }).check();
   await expect(page.getByText("Плейлистов: 1")).toBeVisible();
   await page.getByRole("checkbox", { name: /Вечерний плейлист/ }).check();
@@ -225,6 +226,7 @@ test("previews one, many or all playlists and retries a saved draft without writ
         include_likes: true,
         copy_likes_to_playlist: true,
         quota_auto_resume: true,
+        defer_extended: true,
         all_playlists: true,
         playlist_ids: [],
       },

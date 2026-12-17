@@ -25,6 +25,7 @@ export interface Migration {
 export type MigrationAction = "pause" | "resume" | "cancel" | "retry";
 
 export interface SpotifyUsage {
+  search_passes?: Record<string, number>;
   total: number;
   historical_estimate: number | null;
   operations: Record<
@@ -45,6 +46,12 @@ export interface SpotifyUsage {
 }
 
 export interface MigrationProgress {
+  search?: {
+    pass_number: number;
+    extended_remaining: number;
+    deferred: boolean;
+    exhausted: number;
+  } | null;
   quota_auto_resume?: boolean;
   auto_resume_pending?: boolean;
   spotify_usage?: SpotifyUsage;
@@ -75,6 +82,7 @@ export interface History {
 }
 
 export interface SourceSelection {
+  defer_extended: boolean;
   quota_auto_resume: boolean;
   source_connection_id: number;
   target_connection_id: number;
@@ -110,6 +118,9 @@ const errors: Record<string, string> = {
   migration_internal_error:
     "Приложение прервало обработку из-за внутренней ошибки.",
   spotify_rate_limited: "Spotify ограничил частоту запросов.",
+  spotify_search_budget_exhausted:
+    "Лимит попыток исчерпан из-за ошибок Spotify.",
+  search_source_changed: "Данные запроса изменились. Проверь трек вручную.",
   spotify_quota_exceeded: "Квота Spotify исчерпана.",
   spotify_timeout: "Spotify не ответил вовремя.",
   spotify_unavailable: "Spotify сейчас недоступен.",
@@ -194,6 +205,8 @@ export const api = {
     }),
   progress: (id: number, signal: AbortSignal) =>
     request<MigrationProgress>(`/api/migrations/${id}/progress`, { signal }),
+  enableTwoPass: (id: number) =>
+    post<unknown>(`/api/migrations/${id}/two-pass`, { defer_extended: true }),
   setQuotaAutoResume: (id: number, enabled: boolean) =>
     post<{ quota_auto_resume: boolean; auto_resume_pending: boolean }>(
       `/api/migrations/${id}/quota-auto-resume`,

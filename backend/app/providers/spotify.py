@@ -110,6 +110,7 @@ class Account(BaseModel):
 @dataclass
 class RequestBudget:
     remaining: int
+    before_attempt: Callable[[], None] | None = None
 
 
 attempt_observer: ContextVar[Callable[[str, bool, bool, str | None], None] | None] = (
@@ -260,6 +261,8 @@ class SpotifyClient:
             if budget is not None:
                 if budget.remaining <= 0:
                     raise SpotifyError(429, "spotify_search_budget_exhausted")
+                if budget.before_attempt is not None:
+                    budget.before_attempt()
                 budget.remaining -= 1
             delay = 2 ** min(attempt, 2)
             try:

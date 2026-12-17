@@ -99,6 +99,13 @@ def usage_summary(session: Session, migration_id: int) -> dict[str, object]:
         "quota_exceeded": 0,
         "cache_hits": 0,
     }
+    search_passes = dict(
+        session.execute(
+            select(u.pass_number, func.sum(u.attempts))
+            .where(u.migration_id == migration_id, u.operation == "search")
+            .group_by(u.pass_number)
+        ).all()
+    )
     legacy = None
     for operation, attempts, *values in session.execute(
         select(
@@ -131,6 +138,7 @@ def usage_summary(session: Session, migration_id: int) -> dict[str, object]:
     searched = sum(histogram.values())
     return dict(
         total=sum(operations.values()),
+        search_passes=search_passes,
         operations=operations,
         **counters,
         historical_estimate=legacy,
