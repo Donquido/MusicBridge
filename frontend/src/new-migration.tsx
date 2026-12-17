@@ -4,6 +4,7 @@ import {
   api,
   asMessage,
   describeConnection,
+  type CachePreview,
   type Collection,
   type Connection,
 } from "./api";
@@ -32,6 +33,8 @@ export function NewMigration({
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [includeLikes, setLikes] = useState(false);
   const [deferExtended, setDeferExtended] = useState(false);
+  const [market, setMarket] = useState("");
+  const [cacheBusy, setCacheBusy] = useState(false);
   const [autoResume, setAutoResume] = useState(false);
   const [likeCopy, setLikeCopy] = useState(false);
   const [allPlaylists, setAll] = useState(false);
@@ -84,13 +87,15 @@ export function NewMigration({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!source || !target || busy || (!draftId && !hasSelection)) return;
+    if (!source || !target || cacheBusy || busy || (!draftId && !hasSelection))
+      return;
     setFailure("");
     setBusy(true);
     try {
       let id = draftId;
       if (!id) {
         const migration = await api.create({
+          ...(market ? { market } : {}),
           source_connection_id: source.id,
           target_connection_id: target.id,
           quota_auto_resume: autoResume,
@@ -134,7 +139,7 @@ export function NewMigration({
               Яндекс Музыка
               <select
                 id="source"
-                disabled={busy || Boolean(draftId)}
+                disabled={busy || cacheBusy || Boolean(draftId)}
                 value={source.id}
                 onChange={(e) => changeSource(Number(e.target.value))}
               >
@@ -150,9 +155,12 @@ export function NewMigration({
               Spotify
               <select
                 id="target"
-                disabled={busy || Boolean(draftId)}
+                disabled={busy || cacheBusy || Boolean(draftId)}
                 value={target.id}
-                onChange={(e) => selectTarget(Number(e.target.value))}
+                onChange={(e) => {
+                  selectTarget(Number(e.target.value));
+                  setMarket("");
+                }}
               >
                 {targets.map((item) => (
                   <option key={item.id} value={item.id}>
@@ -162,6 +170,36 @@ export function NewMigration({
               </select>
             </label>
           </div>
+          <label>
+            Страна аккаунта Spotify для кеша (необязательно)
+            <input
+              className="block rounded-md border p-2 mt-1"
+              placeholder="Например, DE"
+              value={market}
+              maxLength={2}
+              pattern="[A-Z]{2}"
+              onChange={(event) => setMarket(event.target.value.toUpperCase())}
+              disabled={busy || cacheBusy || Boolean(draftId)}
+            />
+          </label>
+          <p className="small muted">
+            Сохранённые совпадения используются автоматически. При смене страны
+            укажи новый двухбуквенный код. Без кода кеш привязан только к паре
+            аккаунтов.
+          </p>
+          <HistoryCache
+            key={JSON.stringify([source.id, target.id, market])}
+            source={source.id}
+            target={target.id}
+            market={market}
+            disabled={
+              busy ||
+              cacheBusy ||
+              Boolean(draftId) ||
+              Boolean(market && !/^[A-Z]{2}$/.test(market))
+            }
+            setBusy={setCacheBusy}
+          />
         </Card>
         <Card className="form-card">
           <h2>Коллекции</h2>
@@ -346,7 +384,10 @@ export function NewMigration({
           <p className="muted small">Черновик №{draftId} сохранён.</p>
         )}
         {failure && <Notice message={failure} />}
-        <Button type="submit" disabled={busy || (!hasSelection && !draftId)}>
+        <Button
+          type="submit"
+          disabled={busy || cacheBusy || (!hasSelection && !draftId)}
+        >
           {busy
             ? "Запускаем…"
             : draftId
@@ -368,5 +409,77 @@ function LinkIllustration() {
     <span className="empty-icon">
       <Plus size={24} aria-hidden />
     </span>
+  );
+}
+
+function HistoryCache({
+  source,
+  target,
+  market,
+  disabled,
+  setBusy,
+}: {
+  source: number;
+  target: number;
+  market: string;
+  disabled: boolean;
+  setBusy: (value: boolean) => void;
+}) {
+  const [preview, setPreview] = useState<CachePreview | null>(null);
+  const [message, setMessage] = useState("");
+  async function run(token?: string) {
+    setBusy(true);
+    setMessage("");
+    setPreview(null);
+    try {
+      const result = await api.cacheHistory(source, target, market, token);
+      if (token)
+        setMessage(
+          `Сохранено совпадений — ${result.eligible}. Конфликтов для проверки — ${result.conflicts}.`,
+        );
+      else setPreview(result);
+    } catch (error) {
+      setMessage(asMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details>
+      <summary>Заполнить кеш из истории</summary>
+      <div className="stack">
+        <p className="small muted">
+          Проверим решения за последние 30 дней для выбранных аккаунтов и
+          страны. Конфликтующие варианты потребуют ручного выбора в новой
+          миграции.
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={disabled}
+          onClick={() => void run()}
+        >
+          Проверить историю
+        </Button>
+        {preview && (
+          <>
+            <p role="status">
+              Пригодных совпадений — {preview.eligible}. Конфликтов —{" "}
+              {preview.conflicts}.
+            </p>
+            {preview.eligible + preview.conflicts > 0 && (
+              <Button
+                type="button"
+                disabled={disabled}
+                onClick={() => void run(preview.token)}
+              >
+                Сохранить в кеш
+              </Button>
+            )}
+          </>
+        )}
+        {message && <p role="status">{message}</p>}
+      </div>
+    </details>
   );
 }

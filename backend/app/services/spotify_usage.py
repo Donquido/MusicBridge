@@ -67,10 +67,18 @@ def meter_spotify(
 
 def record_candidate_hit(session: Session, migration_id: int) -> None:
     """A successful manual choice from candidates already stored in SQLite."""
+    _record_hit(session, migration_id, "manual")
+
+
+def record_mapping_hit(session: Session, migration_id: int) -> None:
+    _record_hit(session, migration_id, "mapping")
+
+
+def _record_hit(session: Session, migration_id: int, operation: str) -> None:
     stmt = insert(SpotifyUsage).values(
         migration_id=migration_id,
         pass_number=1,
-        operation="manual",
+        operation=operation,
         track_key=0,
         cache_hits=1,
     )
@@ -107,6 +115,7 @@ def usage_summary(session: Session, migration_id: int) -> dict[str, object]:
         ).all()
     )
     legacy = None
+    mapping_hits = 0
     for operation, attempts, *values in session.execute(
         select(
             u.operation,
@@ -116,11 +125,15 @@ def usage_summary(session: Session, migration_id: int) -> dict[str, object]:
         .where(u.migration_id == migration_id)
         .group_by(u.operation)
     ):
+        totals = dict(zip(counters, values, strict=True))
+        if operation == "mapping":
+            mapping_hits = totals["cache_hits"]
+            continue
         if operation == "legacy":
             legacy = attempts
             continue
         operations[operation] = attempts
-        for key, value in zip(counters, values, strict=True):
+        for key, value in totals.items():
             counters[key] += value
     per_track = (
         select(func.sum(u.attempts).label("n"))
@@ -138,6 +151,7 @@ def usage_summary(session: Session, migration_id: int) -> dict[str, object]:
     searched = sum(histogram.values())
     return dict(
         total=sum(operations.values()),
+        mapping_hits=mapping_hits,
         search_passes=search_passes,
         operations=operations,
         **counters,

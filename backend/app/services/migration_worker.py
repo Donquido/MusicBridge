@@ -89,8 +89,9 @@ class MigrationWorker:
         if not Path(self.engine.url.database).is_file():
             return
         schema = inspect(self.engine)
-        if not schema.has_table("spotify_usage") or not schema.has_table(
-            "search_queue"
+        if not all(
+            schema.has_table(name)
+            for name in ("spotify_usage", "search_queue", "match_cache")
         ):
             return
         try:

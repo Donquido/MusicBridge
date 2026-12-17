@@ -22,6 +22,7 @@ from app.matching.scorer import (
     MatchStatus,
     MatchThresholds,
     MatchTrack,
+    classify_matches,
 )
 from app.matching.search import (
     SearchCursor,
@@ -31,9 +32,11 @@ from app.matching.search import (
     _queries,
     search_candidates,
     search_page,
+    spotify_candidate,
 )
 from app.providers.spotify import RequestBudget, SpotifyError
 from app.providers.spotify_search import SpotifyTrack
+from app.services import match_cache
 from app.services.spotify_usage import meter_spotify
 
 _BATCH_SIZE = 50
@@ -259,7 +262,7 @@ def _queued_page(
     queries = _queries(source)
     initial = SearchCursor.start(queries)
     key = (migration_id, track.id)
-    with Session(engine) as session:
+    with write() as session:
         available = session.scalar(
             select(PlaylistItem.id)
             .join(Playlist)
@@ -271,6 +274,10 @@ def _queued_page(
             .limit(1)
         )
         saved = session.get(SearchQueue, key)
+        if saved is None and match_cache.reuse(
+            session, migration_id, track, thresholds, available is not None
+        ):
+            return True
         cursor = SearchCursor.model_validate(saved.cursor) if saved else initial
         spent = saved.attempts if saved else 0
 
@@ -335,6 +342,11 @@ def _queued_page(
         elif row is not None:
             session.delete(row)
         _save_outcome(session, migration_id, track.id, outcome, provisional=provisional)
+        if not provisional and result.status == MatchStatus.MATCHED:
+            match = session.scalars(
+                select(Match).filter_by(migration_id=migration_id, track_id=track.id)
+            ).one()
+            match_cache.remember(session, match, track, thresholds)
         if not error or error.code not in WAIT_STATES:
             session.get_one(Migration, migration_id).rate_limit_retried = False
         if error and stop:
@@ -417,3 +429,49 @@ def match_summary(match: Match) -> dict[str, object]:
         "reasons": match.reasons,
         "search_attempts": match.search_attempts,
     }
+
+
+def rescore_saved(
+    track: Track, match: Match, thresholds: MatchThresholds
+) -> MatchResult | None:
+    rows = match.candidates
+    # Older snapshots lack the Spotify explicit field and the pre-truncation
+    # count. Missing evidence cannot justify promoting a track to MATCHED.
+    required = {
+        "id",
+        "name",
+        "artists",
+        "duration_ms",
+        "album",
+        "explicit",
+        "external_ids_isrc",
+        "is_playable",
+    }
+    if not rows or any(
+        not isinstance(row, dict)
+        or not required.issubset(row)
+        or not isinstance(row["artists"], list)
+        or not isinstance(row["id"], str)
+        or not row["id"]
+        or row.get("candidate_count") != len(rows)
+        for row in rows
+    ):
+        return None
+    if len({row["id"] for row in rows}) != len(rows):
+        return None
+    candidates = []
+    for row in rows:
+        item = SpotifyTrack(
+            id=row["id"],
+            name=row["name"],
+            duration_ms=row["duration_ms"],
+            artists=[{"name": artist} for artist in row["artists"]],
+            album={"name": row["album"]},
+            explicit=row["explicit"],
+            external_ids={"isrc": row["external_ids_isrc"]}
+            if row["external_ids_isrc"]
+            else None,
+            is_playable=False if row.get("restriction") else row["is_playable"],
+        )
+        candidates.append(spotify_candidate(item, row["id"]))
+    return classify_matches(source_track(track), candidates, thresholds=thresholds)

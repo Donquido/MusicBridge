@@ -109,6 +109,8 @@ export const reviewApi = {
       `/api/migrations/${id}/tracks?${new URLSearchParams(Object.entries(query).map(([key, value]) => [key, String(value)]))}`,
       { signal },
     ),
+  forget: (id: number) =>
+    request<MatchDetail>(`/api/matches/${id}/cache`, { method: "DELETE" }),
   match: (id: number, signal: AbortSignal) =>
     request<MatchDetail>(`/api/matches/${id}`, { signal }),
   decide: (id: number, decision: Decision) =>

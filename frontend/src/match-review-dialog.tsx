@@ -322,6 +322,23 @@ export function MatchReviewDialog({
             </div>
           )}
           <div className="review-dialog-actions">
+            {(current.status === "MATCHED" ||
+              current.reasons.some((reason) =>
+                reason.startsWith("cache_"),
+              )) && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  void change(
+                    () => reviewApi.forget(matchId),
+                    "Кеш этого трека очищен. Решение в текущей миграции сохранено.",
+                  )
+                }
+              >
+                Удалить из кеша
+              </Button>
+            )}
             {editable && current.status !== "SKIPPED" && (
               <Button
                 variant="outline"

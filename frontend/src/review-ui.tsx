@@ -13,6 +13,10 @@ export const matchLabels: Record<string, string> = {
 };
 
 export const reviewReasons: Record<string, string> = {
+  cache_manual: "Ручной выбор из предыдущей миграции",
+  cache_auto: "Автоматическое совпадение из кеша",
+  cache_conflict: "В истории есть разные варианты. Выбери подходящий.",
+  cache_stale: "Проверь прежний ручной выбор ещё раз.",
   title_missing: "Не хватает названия",
   title_differs: "Названия различаются",
   artists_missing: "Не хватает данных об исполнителях",

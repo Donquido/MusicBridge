@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.database.engine import create_database_engine
 from app.database.models import (
     Match,
+    MatchCache,
     Migration,
     Playlist,
     PlaylistItem,
@@ -1521,3 +1522,290 @@ def test_two_pass_skips_unavailable_and_manual_decisions(
         "UNAVAILABLE": 1,
     }
     upstream.assert_not_called()
+
+
+def repeat_collection(api, *, market="", target=2, extra=0):
+    with api.app.state.migration_worker.write() as session:
+        job = Migration(
+            source_connection_id=1,
+            target_connection_id=target,
+            status="CREATED",
+            options={"two_pass": True, "market": market},
+        )
+        session.add(job)
+        session.add_all(
+            source_track(f"new{i}", isrc=f"USAAA27{i:05}") for i in range(extra)
+        )
+        session.flush()
+        playlist = Playlist(
+            migration_id=job.id, source_playlist_id="5", name="Again", status="FETCHED"
+        )
+        session.add(playlist)
+        session.flush()
+        for position, tid in enumerate(
+            session.scalars(select(Track.id).order_by(Track.id))
+        ):
+            session.add(
+                PlaylistItem(playlist_id=playlist.id, track_id=tid, position=position)
+            )
+        return job.id, playlist.id
+
+
+def start_and_review(api, mid, wait_for_migration):
+    assert api.post(f"/api/migrations/{mid}/start").status_code == 202
+    return wait_for_migration(api, mid, "AWAITING_REVIEW")
+
+
+CACHED_ID = "A" * 22
+OTHER_ID = "B" * 22
+
+
+def test_cache_repeat_plus_100_and_one_stale(api, upstream, wait_for_migration):
+    mid, _ = two_pass_snapshot(api, source_track(), source_track("22"))
+    upstream.side_effect = lambda request: page(
+        wire(
+            CACHED_ID,
+            external_ids={"isrc": request.url.params["q"].removeprefix("isrc:")},
+        )
+    )
+    start_and_review(api, mid, wait_for_migration)
+    assert upstream.call_count == 2
+    upstream.reset_mock()
+    mid, pid = repeat_collection(api)
+    assert start_and_review(api, mid, wait_for_migration)["counts"] == {"MATCHED": 2}
+    stats = api.get(f"/api/migrations/{mid}/progress").json()["spotify_usage"]
+    assert (
+        stats["mapping_hits"] == 2 and stats["total"] == stats["searched_tracks"] == 0
+    )
+    assert all(item["match"]["search_attempts"] == 0 for item in results(api, mid, pid))
+    upstream.assert_not_called()
+    with api.app.state.migration_worker.write() as session:
+        session.scalars(select(MatchCache)).first().algorithm = "outdated"
+    mid, _ = repeat_collection(api, extra=100)
+    assert start_and_review(api, mid, wait_for_migration)["counts"] == {"MATCHED": 102}
+    assert upstream.call_count == 101
+
+
+@pytest.mark.parametrize(
+    "change", ["market", "version", "availability", "account", "expiry"]
+)
+def test_cache_invalidated(api, upstream, wait_for_migration, change):
+    mid, _ = two_pass_snapshot(api, source_track())
+    upstream.side_effect = lambda request: page(wire(CACHED_ID))
+    start_and_review(api, mid, wait_for_migration)
+    options = {}
+    with api.app.state.migration_worker.write() as session:
+        entry = session.scalars(select(MatchCache)).one()
+        if change == "market":
+            options["market"] = "DE"
+        elif change == "version":
+            session.scalars(select(Track)).one().source_metadata = {"version": "Live"}
+        elif change == "availability":
+            entry.candidates = [{**entry.candidates[0], "is_playable": False}]
+        elif change == "expiry":
+            entry.checked_at = datetime(2000, 1, 1)
+        elif change == "account":
+            account = create_connection(
+                session,
+                provider="spotify",
+                external_user_id="another",
+                credentials=spotify.Tokens(
+                    access_token="test",
+                    refresh_token="refresh",
+                    expires_at=time() + 3600,
+                )
+                .model_dump_json()
+                .encode(),
+            )
+            session.flush()
+            options["target"] = account.id
+    upstream.reset_mock()
+    mid, _ = repeat_collection(api, **options)
+    start_and_review(api, mid, wait_for_migration)
+    assert upstream.called
+
+
+@pytest.mark.parametrize("connection", [1, 2])
+def test_cache_manual_skip_reset_and_account_erasure(
+    api, upstream, wait_for_migration, connection
+):
+    mid, playlists = two_pass_snapshot(api, source_track())
+    upstream.side_effect = [
+        page(wire(CACHED_ID), wire(OTHER_ID, name="Different", external_ids={})),
+        page(wire(CACHED_ID)),
+    ]
+    start_and_review(api, mid, wait_for_migration)
+    match = results(api, mid, playlists[0])[0]["match"]
+    path = f"/api/matches/{match['id']}"
+    assert (
+        api.patch(path, json={"action": "select", "candidate_id": OTHER_ID}).status_code
+        == 200
+    )
+    assert api.patch(path, json={"action": "skip"}).status_code == 200
+    mid, pid = repeat_collection(api)
+    start_and_review(api, mid, wait_for_migration)
+    chosen = results(api, mid, pid)[0]["match"]
+    assert chosen["manually_selected"] and chosen["target_track_id"] == OTHER_ID
+    assert upstream.call_count == 1
+    assert api.delete(f"/api/matches/{chosen['id']}/cache").status_code == 200
+    assert results(api, mid, pid)[0]["match"] == chosen
+    mid, _ = repeat_collection(api)
+    start_and_review(api, mid, wait_for_migration)
+    assert upstream.call_count == 2
+    assert api.delete(f"/api/connections/{connection}").status_code == 204
+    with Session(api.app.state.database_engine) as session:
+        assert not session.scalar(select(MatchCache))
+
+
+def test_cache_history_preview_conflicts_idempotency(api, upstream, wait_for_migration):
+    mid, playlists = snapshot(api, source_track(), source_track("22"))
+    upstream.side_effect = [page(wire(CACHED_ID)), page(wire(CACHED_ID))]
+    start_and_review(api, mid, wait_for_migration)
+    before = results(api, mid, playlists[0])
+    choice = {"source_connection_id": 1, "target_connection_id": 2}
+    preview = api.post("/api/match-cache/preview", json=choice).json()
+    assert preview["eligible"] == 2
+    with api.app.state.migration_worker.write() as session:
+        assert session.scalar(select(MatchCache)) is None
+        original = session.scalars(select(Match).order_by(Match.id)).first()
+        job = Migration(
+            source_connection_id=1, target_connection_id=2, status="COMPLETED"
+        )
+        session.add(job)
+        session.flush()
+        session.add(
+            Match(
+                migration_id=job.id,
+                track_id=original.track_id,
+                status="MATCHED",
+                confidence=100,
+                target_track_id=OTHER_ID,
+                candidates=[
+                    {
+                        **original.candidates[0],
+                        "id": OTHER_ID,
+                        "uri": f"spotify:track:{OTHER_ID}",
+                    }
+                ],
+            )
+        )
+    path = "/api/match-cache/apply"
+    assert api.post(path, json={**choice, "token": preview["token"]}).status_code == 409
+    preview = api.post("/api/match-cache/preview", json=choice).json()
+    assert preview["eligible"] == preview["conflicts"] == 1
+    confirmation = {**choice, "token": preview["token"]}
+    assert api.post(path, json=confirmation).json() == preview
+    assert api.post(path, json=confirmation).json()["eligible"] == 0
+    assert results(api, mid, playlists[0]) == before
+    mid, pid = repeat_collection(api)
+    assert start_and_review(api, mid, wait_for_migration)["counts"] == {
+        "MATCHED": 1,
+        "REVIEW_REQUIRED": 1,
+    }
+    first = results(api, mid, pid)[0]["match"]
+    assert first["reasons"] == ["cache_conflict"] and len(first["candidates"]) == 2
+    assert upstream.call_count == 2
+
+
+@pytest.mark.skipif(
+    os.getenv("MB_SCALE_TEST") != "1", reason="Opt-in SQLite throughput test"
+)
+def test_cache_2113_then_100_new_tracks(api, upstream):
+    def run(mid, total, expected):
+        url = f"/api/migrations/{mid}"
+        upstream.reset_mock()
+        assert api.post(url + "/start").status_code == 202
+        deadline = monotonic() + 120
+        while monotonic() < deadline and api.get(url).json()["status"] == "MATCHING":
+            sleep(0.25)
+        state = api.get(url).json()
+        assert state["status"] == "AWAITING_REVIEW"
+        assert state["counts"] == {"MATCHED": total}
+        assert upstream.call_count == expected
+        stats = api.get(url + "/progress").json()["spotify_usage"]
+        assert stats["mapping_hits"] == total - expected
+        assert stats["total"] == expected
+
+    def lookup(request):
+        isrc = request.url.params["q"].removeprefix("isrc:")
+        return page(wire(isrc.rjust(22, "0"), external_ids={"isrc": isrc}))
+
+    upstream.side_effect = lookup
+    mid, _ = two_pass_snapshot(
+        api, *(source_track(str(i), isrc=f"USAAA26{i:05}") for i in range(2113))
+    )
+    run(mid, 2113, 2113)
+    mid, _ = repeat_collection(api)
+    run(mid, 2113, 0)
+    mid, _ = repeat_collection(api, extra=100)
+    run(mid, 2213, 100)
+
+
+def test_cache_repeat_search_observes_new_restrictions(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(api, source_track())
+    upstream.side_effect = [
+        page(wire(CACHED_ID)),
+        page(wire(CACHED_ID, is_playable=False)),
+        page(wire(OTHER_ID)),
+    ]
+    start_and_review(api, mid, wait_for_migration)
+    match = results(api, mid, playlists[0])[0]["match"]
+    result = api.post(f"/api/matches/{match['id']}/search", json={"query": "Numb"})
+    assert result.json()["status"] == "UNAVAILABLE"
+    mid, pid = repeat_collection(api)
+    start_and_review(api, mid, wait_for_migration)
+    assert results(api, mid, pid)[0]["match"]["target_track_id"] == OTHER_ID
+    assert upstream.call_count == 3
+
+
+def test_cache_stale_manual_requires_confirmation(api, upstream, wait_for_migration):
+    mid, playlists = two_pass_snapshot(api, source_track())
+    upstream.side_effect = [page(wire(CACHED_ID))]
+    start_and_review(api, mid, wait_for_migration)
+    match = results(api, mid, playlists[0])[0]["match"]
+    assert (
+        api.patch(
+            f"/api/matches/{match['id']}",
+            json={"action": "select", "candidate_id": CACHED_ID},
+        ).status_code
+        == 200
+    )
+    with api.app.state.migration_worker.write() as session:
+        session.scalars(select(Track)).one().source_metadata = {"version": "Live"}
+    mid, pid = repeat_collection(api)
+    start_and_review(api, mid, wait_for_migration)
+    stale = results(api, mid, pid)[0]["match"]
+    assert stale["status"] == "REVIEW_REQUIRED" and stale["reasons"] == ["cache_stale"]
+    assert (
+        stale["target_track_id"] is None and stale["candidates"][0]["id"] == CACHED_ID
+    )
+    upstream.assert_called_once()
+
+
+def test_cache_history_skips_truncated_evidence_and_unavailable_tracks(
+    api, upstream, wait_for_migration
+):
+    mid, _ = snapshot(api, source_track(), source_track("22"), source_track("33"))
+    upstream.side_effect = lambda request: page(wire(CACHED_ID))
+    start_and_review(api, mid, wait_for_migration)
+    with api.app.state.migration_worker.write() as session:
+        first, second, third = session.scalars(select(Match).order_by(Match.id))
+        first.candidates = [{**first.candidates[0], "candidate_count": 10}]
+        second.candidates = [{**second.candidates[0], "is_playable": False}]
+        third.candidates = [{**third.candidates[0], "uri": f"spotify:track:{OTHER_ID}"}]
+    preview = api.post(
+        "/api/match-cache/preview",
+        json={"source_connection_id": 1, "target_connection_id": 2},
+    ).json()
+    assert preview["eligible"] == preview["conflicts"] == 0
+
+
+def test_cache_version_removed_in_new_snapshot():
+    track = source_track(source_metadata={"version": "Live"})
+    entry = yandex.SourceEntry(
+        "11", None, None, None, yandex.Track.de_json({"id": 11, "title": "Numb"}, None)
+    )
+    _apply_metadata(track, entry, None)
+    assert "version" not in track.source_metadata

@@ -47,6 +47,10 @@ async function mockApi(page: Page, initialAccounts = accounts) {
     const method = route.request().method();
     const body = route.request().postDataJSON() as unknown;
     calls.push({ path: pathname, method, body });
+    if (pathname.startsWith("/api/match-cache/"))
+      return route.fulfill({
+        json: { eligible: 8, conflicts: 2, token: "preview" },
+      });
     if (pathname === "/api/connections")
       return route.fulfill({ json: available });
     if (pathname === "/api/connections/yandex" && method === "POST") {
@@ -269,4 +273,29 @@ test("guides a user without both accounts back to connections", async ({
   await expect(
     page.getByRole("heading", { name: "Подключения" }),
   ).toBeVisible();
+});
+
+test("previews history before applying and separates market contexts", async ({
+  page,
+}) => {
+  const calls = await mockApi(page);
+  await page.goto("/#new");
+  const market = page.getByLabel(/Страна аккаунта Spotify/);
+  await market.fill("de");
+  await page.getByText("Заполнить кеш из истории").click();
+  await page.getByRole("button", { name: "Проверить историю" }).click();
+  await expect(
+    page.getByText(/Пригодных совпадений — 8. Конфликтов — 2/),
+  ).toBeVisible();
+  expect(calls.some((call) => call.path.endsWith("/apply"))).toBeFalsy();
+  await page.getByRole("button", { name: "Сохранить в кеш" }).click();
+  await expect(page.getByText(/Сохранено совпадений — 8/)).toBeVisible();
+  expect(calls.find((call) => call.path.endsWith("/apply"))?.body).toEqual({
+    source_connection_id: 1,
+    target_connection_id: 2,
+    market: "DE",
+    token: "preview",
+  });
+  await market.fill("FR");
+  await expect(page.getByText(/Сохранено совпадений/)).toHaveCount(0);
 });

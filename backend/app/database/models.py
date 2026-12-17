@@ -293,3 +293,23 @@ class SearchQueue(Base):
     attempts: Mapped[int]
     cursor: Mapped[dict[str, Any]] = mapped_column(JSON)
     last_error: Mapped[str | None]
+
+
+class MatchCache(Base):
+    __tablename__ = "match_cache"
+
+    source_connection_id: Mapped[int] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE"), primary_key=True
+    )
+    target_connection_id: Mapped[int] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE"), primary_key=True
+    )
+    source_provider: Mapped[str] = mapped_column(primary_key=True)
+    source_id: Mapped[str] = mapped_column(primary_key=True)
+    target_provider: Mapped[str] = mapped_column(primary_key=True)
+    market: Mapped[str] = mapped_column(primary_key=True)
+    source_signature: Mapped[str]
+    algorithm: Mapped[str]
+    manual: Mapped[bool]
+    candidates: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    checked_at: Mapped[datetime]

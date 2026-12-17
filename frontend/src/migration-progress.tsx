@@ -491,6 +491,12 @@ function SpotifyStats({ usage }: { usage: SpotifyUsage }) {
   return (
     <Card className="form-card">
       <h2>Запросы к Spotify</h2>
+      {Boolean(usage.mapping_hits) && (
+        <p>
+          Совпадений из кеша без поиска —{" "}
+          {number.format(usage.mapping_hits ?? 0)}
+        </p>
+      )}
       {usage.search_passes?.["1"] !== undefined && (
         <p>
           Первый проход · {number.format(usage.search_passes["1"] ?? 0)} ·

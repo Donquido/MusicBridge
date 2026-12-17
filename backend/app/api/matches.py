@@ -15,6 +15,7 @@ from pydantic import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.connections import active_connection
 from app.api.errors import ApiError
 from app.api.spotify_auth import spotify_read_session
 from app.database.models import Match, Migration, Track
@@ -22,6 +23,8 @@ from app.matching.scorer import MatchStatus, score_candidate
 from app.matching.search import search_candidates, spotify_candidate
 from app.providers.spotify import RequestBudget, SpotifyError
 from app.providers.spotify_search import SpotifyTrack
+from app.services import match_cache
+from app.services.cache_history import plan_history
 from app.services.matching import (
     MAX_SAVED_CANDIDATES,
     candidate_summary,
@@ -212,9 +215,18 @@ def update_match(
                 if candidate is None:
                     raise ApiError(404, "match_candidate_not_found")
         _update_decision(match, decision.action, candidate)
+        track = session.get_one(Track, match.track_id)
+        if candidate is not None:
+            match_cache.remember(
+                session, match, track, request.app.state.settings.match_thresholds
+            )
+        elif decision.action == "reset":
+            match_cache.forget(
+                session, session.get_one(Migration, match.migration_id), track
+            )
         if isinstance(decision, SelectCandidate) and decision.candidate_id is not None:
             record_candidate_hit(session, match.migration_id)
-        return _detail(match, session.get_one(Track, match.track_id))
+        return _detail(match, track)
 
 
 def _search_match(
@@ -245,7 +257,9 @@ def _search_match(
 
     with request.app.state.migration_worker.write() as session:
         match = _match(session, match_id)
-        _reviewable(session, match.migration_id)
+        job = _reviewable(session, match.migration_id)
+        track = session.get_one(Track, match.track_id)
+        match_cache.observe_availability(session, job, track, fields["candidates"])
         if match.manually_selected:
             selected = next(
                 (
@@ -265,6 +279,7 @@ def _search_match(
         else:
             for field, value in fields.items():
                 setattr(match, field, value)
+            match_cache.remember(session, match, track, settings.match_thresholds)
         return _detail(match, session.get_one(Track, match.track_id))
 
 
@@ -337,3 +352,55 @@ def search_selected(
             )
         updated.append(match_id)
     return JSONResponse({"updated_match_ids": updated})
+
+
+@router.delete("/matches/{match_id}/cache")
+def clear_cache(match_id: int, request: Request) -> dict[str, object]:
+    with request.app.state.migration_worker.write() as session:
+        match = _match(session, match_id)
+        track = session.get_one(Track, match.track_id)
+        match_cache.forget(
+            session, session.get_one(Migration, match.migration_id), track
+        )
+        return _detail(match, track)
+
+
+class HistorySelection(BaseModel):
+    source_connection_id: int = Field(gt=0)
+    target_connection_id: int = Field(gt=0)
+    market: str = Field(default="", pattern=r"^([A-Z]{2})?$")
+
+
+class HistoryConfirmation(HistorySelection):
+    token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def _history(session: Session, choice: HistorySelection, request: Request):
+    source = active_connection(session, choice.source_connection_id)
+    target = active_connection(session, choice.target_connection_id)
+    if source.provider != "yandex" or target.provider != "spotify":
+        raise ApiError(400, "migration_provider_pair_required")
+    return plan_history(
+        session,
+        source.id,
+        target.id,
+        choice.market,
+        request.app.state.settings.match_thresholds,
+    )
+
+
+@router.post("/match-cache/preview")
+def preview_cache(choice: HistorySelection, request: Request) -> dict:
+    with Session(request.app.state.database_engine) as session:
+        return _history(session, choice, request)[0]
+
+
+@router.post("/match-cache/apply")
+def apply_cache(choice: HistoryConfirmation, request: Request) -> dict:
+    with request.app.state.migration_worker.write() as session:
+        preview, entries = _history(session, choice, request)
+        if entries and preview["token"] != choice.token:
+            raise ApiError(409, "cache_preview_changed")
+        for entry in entries:
+            session.merge(entry)
+        return preview

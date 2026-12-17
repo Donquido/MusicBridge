@@ -232,6 +232,8 @@ async function mockReview(page: Page, padded = false) {
     if (pathname.startsWith("/api/matches/")) {
       const match = rows.get(Number(pathname.split("/")[3]));
       if (!match) throw new Error(`Unknown match ${pathname}`);
+      if (method === "DELETE" && pathname.endsWith("/cache"))
+        return route.fulfill({ json: match });
       if (method === "GET") return route.fulfill({ json: match });
       if (method === "PATCH") {
         const decision = body as {
@@ -384,6 +386,8 @@ test("reviews visible candidates, changes the query, selects a candidate and adv
   await expect(dialog.getByText("Новый результат поиска")).toBeVisible();
   await dialog.getByRole("button", { name: "Выбрать", exact: true }).click();
   await expect(dialog.getByText("Кандидат выбран.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Удалить из кеша" }).click();
+  await expect(dialog.getByText(/Кеш этого трека очищен/)).toBeVisible();
   await dialog.getByRole("button", { name: "Следующий для проверки" }).click();
   await expect(
     dialog.getByRole("heading", { name: "Трек без совпадения" }),

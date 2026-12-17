@@ -37,6 +37,7 @@ export interface SpotifyUsage {
   rate_limited: number;
   quota_exceeded: number;
   cache_hits: number;
+  mapping_hits?: number;
   positions: number;
   unique_tracks: number;
   processed_tracks: number;
@@ -81,7 +82,14 @@ export interface History {
   items: Migration[];
 }
 
+export interface CachePreview {
+  eligible: number;
+  conflicts: number;
+  token: string;
+}
+
 export interface SourceSelection {
+  market?: string;
   defer_extended: boolean;
   quota_auto_resume: boolean;
   source_connection_id: number;
@@ -93,6 +101,7 @@ export interface SourceSelection {
 }
 
 const errors: Record<string, string> = {
+  cache_preview_changed: "История изменилась. Проверь её ещё раз.",
   yandex_invalid_token:
     "Токен Яндекс Музыки недействителен. Получи новый токен и попробуй снова.",
   yandex_timeout: "Яндекс Музыка долго отвечает. Попробуй ещё раз.",
@@ -193,6 +202,21 @@ export function post<T>(path: string, body?: unknown) {
 }
 
 export const api = {
+  cacheHistory: (
+    source: number,
+    target: number,
+    market: string,
+    token?: string,
+  ) =>
+    post<CachePreview>(
+      token ? "/api/match-cache/apply" : "/api/match-cache/preview",
+      {
+        source_connection_id: source,
+        target_connection_id: target,
+        market,
+        token,
+      },
+    ),
   connections: (signal: AbortSignal) =>
     request<Connection[]>("/api/connections", { signal }),
   connectYandex: (token: string) =>

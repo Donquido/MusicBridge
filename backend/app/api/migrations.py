@@ -48,6 +48,7 @@ class SourceSelection(BaseModel):
     target_connection_id: int = Field(gt=0)
     quota_auto_resume: StrictBool = False
     defer_extended: StrictBool = False
+    market: str = Field(default="", pattern=r"^([A-Z]{2})?$")
     include_likes: bool = False
     copy_likes_to_playlist: bool = False
     all_playlists: bool = False

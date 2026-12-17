@@ -82,6 +82,8 @@ def _apply_metadata(
             record.duration_ms = track.duration_ms
 
     metadata = _recording_fields(record, entry.track, full)
+    if variants:
+        metadata.pop("version", None)
     album_id = entry.album_id or next(
         (
             str(track.albums[0].id)

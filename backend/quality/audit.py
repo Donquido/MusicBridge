@@ -11,10 +11,8 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.database.models import Match, Migration, Playlist, PlaylistItem, Track
-from app.matching.scorer import MatchStatus, canonical_isrc, classify_matches
-from app.matching.search import spotify_candidate
-from app.providers.spotify_search import SpotifyTrack
-from app.services.matching import source_track
+from app.matching.scorer import MatchStatus, MatchThresholds, canonical_isrc
+from app.services.matching import rescore_saved
 
 
 def _coverage(counts: Counter, fields: dict | None) -> None:
@@ -29,44 +27,9 @@ def _coverage(counts: Counter, fields: dict | None) -> None:
 
 
 def _rescore(track: Track, match: Match) -> dict | None:
-    rows = match.candidates
-    # Older snapshots lack the Spotify explicit field and the pre-truncation
-    # count. Missing evidence cannot justify promoting a track to MATCHED.
-    required = {
-        "id",
-        "name",
-        "artists",
-        "duration_ms",
-        "album",
-        "explicit",
-        "external_ids_isrc",
-        "is_playable",
-    }
-    if not rows or any(
-        not required.issubset(row)
-        or not row["id"]
-        or row.get("candidate_count") != len(rows)
-        for row in rows
-    ):
+    result = rescore_saved(track, match, MatchThresholds())
+    if result is None:
         return None
-    if len({row["id"] for row in rows}) != len(rows):
-        return None
-    candidates = []
-    for row in rows:
-        item = SpotifyTrack(
-            id=row["id"],
-            name=row["name"],
-            duration_ms=row["duration_ms"],
-            artists=[{"name": artist} for artist in row["artists"]],
-            album={"name": row["album"]},
-            explicit=row["explicit"],
-            external_ids={"isrc": row["external_ids_isrc"]}
-            if row["external_ids_isrc"]
-            else None,
-            is_playable=False if row.get("restriction") else row["is_playable"],
-        )
-        candidates.append(spotify_candidate(item, row["id"]))
-    result = classify_matches(source_track(track), candidates)
     score = next(
         (x.score for x in result.candidates if x.candidate.id == result.selected_id),
         None,
