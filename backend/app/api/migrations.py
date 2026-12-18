@@ -23,8 +23,13 @@ from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
 from app.services.import_plan import (
     ConfirmedImport,
+    OrderFilter,
+    OrderView,
+    affected_positions,
     build_import_plan,
+    order_page,
     preview_token,
+    source_playlists,
     summarize_import,
 )
 from app.services.liked_import import liked_items_for, queue_liked_import
@@ -569,6 +574,10 @@ def get_positions(
     status: TrackFilter | None = None,
     sort: TrackOrder = "source",
     after_track_id: Annotated[int | None, Query(gt=0)] = None,
+    order_view: OrderView | None = None,
+    order_filter: OrderFilter = "all",
+    copy_likes_to_playlist: bool | None = None,
+    changed_track_id: Annotated[int | None, Query(gt=0)] = None,
 ) -> dict[str, object]:
     with Session(request.app.state.database_engine) as session:
         condition = and_(Match.migration_id == migration_id, Match.track_id == Track.id)
@@ -601,26 +610,62 @@ def get_positions(
         migration = session.get(Migration, migration_id)
         if migration is None:
             raise ApiError(404, "migration_not_found")
-        rows = _filter_tracks(rows, status or default_status, q)
-        if after_track_id is not None:
-            rows = rows.where(Track.id > after_track_id)
-        # Exclude candidate JSON and source metadata from the count query.
-        total = session.scalar(
-            select(func.count()).select_from(
-                rows.with_only_columns(Track.id).subquery()
+        extra = {}
+        positions = {}
+        if order_view:
+            if (
+                playlist_id is None
+                or status is not None
+                or q
+                or sort != "source"
+                or after_track_id is not None
+            ):
+                raise ApiError(400, "invalid_order_query")
+            if migration.phase != "MATCHING" or migration.confirmed_import is not None:
+                raise ApiError(409, "migration_review_unavailable")
+            extra, positions = order_page(
+                session,
+                migration,
+                playlist,
+                view=order_view,
+                display=order_filter,
+                offset=offset,
+                limit=limit,
+                copy_likes=_copy_likes(migration, copy_likes_to_playlist),
             )
-        )
-        if sort != "source":
-            score = (
-                Match.confidence.asc()
-                if sort == "score_asc"
-                else Match.confidence.desc()
+            total = extra.pop("total")
+            rows = rows.where(PlaylistItem.position.in_(positions.keys()))
+            if changed_track_id is not None:
+                extra["affected"] = affected_positions(
+                    session, migration_id, changed_track_id
+                )
+        else:
+            if playlist_id is None and migration.phase == "MATCHING":
+                sources, likes = source_playlists(session, migration)
+                extra["order_playlists"] = [
+                    {"id": p.id, "name": p.name, "likes": p.id == likes}
+                    for p in sources
+                ]
+                extra["copy_likes_to_playlist"] = _copy_likes(migration, None)
+            rows = _filter_tracks(rows, status or default_status, q)
+            if after_track_id is not None:
+                rows = rows.where(Track.id > after_track_id)
+            # Exclude candidate JSON and source metadata from the count query.
+            total = session.scalar(
+                select(func.count()).select_from(
+                    rows.with_only_columns(Track.id).subquery()
+                )
             )
-            rows = rows.order_by(score.nulls_last())
+            if sort != "source":
+                score = (
+                    Match.confidence.asc()
+                    if sort == "score_asc"
+                    else Match.confidence.desc()
+                )
+                rows = rows.order_by(score.nulls_last())
+            rows = rows.offset(offset).limit(limit)
         items = []
-        for row in session.execute(
-            rows.order_by(source_order).offset(offset).limit(limit)
-        ):
+        for row in session.execute(rows.order_by(source_order)):
             track, match = row[:2]
             item = {
                 "match": match_summary(match) if match else None,
@@ -628,6 +673,19 @@ def get_positions(
             }
             if playlist_id is not None:
                 position = row[2]
+                if order_view:
+                    item.update(positions[position.position])
+                    # The review dialog fetches full candidates only when opened.
+                    if match:
+                        item["match"]["candidates"] = [
+                            {
+                                key: c.get(key)
+                                for key in ("id", "name", "artists", "url")
+                            }
+                            for c in match.candidates
+                            if match.target_track_id
+                            and c.get("id") == match.target_track_id
+                        ]
                 item.update(
                     position=position.position,
                     added_at=position.added_at,
@@ -639,6 +697,7 @@ def get_positions(
             "offset": offset,
             "limit": limit,
             "total": total,
+            **extra,
             "migration_status": migration.status,
             "local_review": local_review(migration),
             "resume_at": datetime.fromtimestamp(migration.resume_at, UTC)

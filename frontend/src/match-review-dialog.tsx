@@ -104,7 +104,7 @@ export function MatchReviewDialog({
   initialMatchId: number;
   editable: boolean;
   waitMessage: string;
-  onChanged: () => void;
+  onChanged: (trackId?: number) => void;
   onClose: () => void;
 }) {
   const offline = Boolean(waitMessage);
@@ -146,7 +146,7 @@ export function MatchReviewDialog({
       const updated = await operation();
       setDetail(updated);
       setFeedback(typeof message === "string" ? message : message(updated));
-      onChanged();
+      onChanged(updated.track.id);
     } catch (failure) {
       if (
         failure instanceof ApiRequestError &&

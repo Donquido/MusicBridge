@@ -60,7 +60,38 @@ export interface MatchDetail extends Match {
   track: SourceTrack;
 }
 
+export interface OrderPlaylist {
+  id: number;
+  name: string;
+  likes: boolean;
+}
+export type OrderView = "compare" | "spotify";
+export type OrderFilter = "all" | "gaps" | "ready" | "repeats";
+export interface OrderPage {
+  source_total: number;
+  destination_total: number;
+  total: number;
+  liked_total: number | null;
+  ordered: boolean;
+  affected?: {
+    playlist_id: number;
+    name: string;
+    count: number;
+    positions: number[];
+  }[];
+  items: {
+    position: number;
+    target_position: number | null;
+    decision: string;
+    error: string | null;
+    occurrences: number;
+    track: SourceTrack | null;
+    match: Match | null;
+  }[];
+}
 export interface MatchPage {
+  order_playlists?: OrderPlaylist[];
+  copy_likes_to_playlist?: boolean;
   offset: number;
   limit: number;
   total: number;
@@ -108,6 +139,27 @@ type Decision =
   | { action: "select"; spotify_track: string; local_only?: boolean };
 
 export const reviewApi = {
+  order: (
+    id: number,
+    params: {
+      playlist_id: number;
+      order_view: OrderView;
+      order_filter: OrderFilter;
+      copy_likes_to_playlist: boolean;
+      offset: number;
+      limit: number;
+      changed_track_id?: number;
+    },
+    signal: AbortSignal,
+  ) =>
+    request<OrderPage>(
+      `/api/migrations/${id}/tracks?${new URLSearchParams(
+        Object.entries(params)
+          .filter(([, v]) => v !== undefined)
+          .map(([k, v]) => [k, String(v)]),
+      )}`,
+      { signal },
+    ),
   tracks: (id: number, query: MatchQuery, signal?: AbortSignal) =>
     request<MatchPage>(
       `/api/migrations/${id}/tracks?${new URLSearchParams(Object.entries(query).map(([key, value]) => [key, String(value)]))}`,
@@ -141,10 +193,14 @@ export const reviewApi = {
         versions,
       },
     ),
-  preview: (id: number, signal: AbortSignal) =>
-    request<ImportPreview>(`/api/migrations/${id}/preview`, { signal }),
-  confirm: (id: number, token: string) =>
+  preview: (id: number, signal: AbortSignal, copy?: boolean) =>
+    request<ImportPreview>(
+      `/api/migrations/${id}/preview${copy === undefined ? "" : "?copy_likes_to_playlist=" + copy}`,
+      { signal },
+    ),
+  confirm: (id: number, token: string, copy?: boolean) =>
     post<ImportPreview>(`/api/migrations/${id}/import`, {
       preview_token: token,
+      copy_likes_to_playlist: copy,
     }),
 };

@@ -115,7 +115,10 @@ def _positions(
                 Match.track_id == PlaylistItem.track_id,
             ),
         )
-        .where(Playlist.migration_id == migration_id)
+        .where(
+            Playlist.migration_id == migration_id,
+            PlaylistItem.playlist_id.in_(collections.keys()),
+        )
         .order_by(PlaylistItem.playlist_id, PlaylistItem.position)
     )
     for (
@@ -182,13 +185,9 @@ def _destinations(
     return destinations
 
 
-def plan_collections(
-    session: Session,
-    migration: Migration,
-    *,
-    copy_likes_to_playlist: bool = False,
-    require_complete: bool = True,
-) -> list[PlannedCollection]:
+def source_playlists(
+    session: Session, migration: Migration
+) -> tuple[list[Playlist], int | None]:
     playlists = session.scalars(
         select(Playlist)
         .where(Playlist.migration_id == migration.id)
@@ -202,6 +201,109 @@ def plan_collections(
     sources = [
         p for p in playlists if p.source_playlist_id is not None or p.id == likes_id
     ]
+    return sources, likes_id
+
+
+OrderView = Literal["compare", "spotify"]
+OrderFilter = Literal["all", "ready", "gaps", "repeats"]
+
+
+def affected_positions(
+    session: Session, migration_id: int, changed_track_id: int
+) -> list[dict]:
+    affected = session.execute(
+        select(Playlist.id, Playlist.name, PlaylistItem.position)
+        .join(PlaylistItem, PlaylistItem.playlist_id == Playlist.id)
+        .where(
+            Playlist.migration_id == migration_id,
+            PlaylistItem.track_id == changed_track_id,
+        )
+        .order_by(Playlist.id, PlaylistItem.position)
+    )
+    groups = {}
+    for pid, name, index in affected:
+        group = groups.setdefault(
+            pid,
+            {"playlist_id": pid, "name": name, "count": 0, "positions": []},
+        )
+        group["count"] += 1
+        if len(group["positions"]) < 8:
+            group["positions"].append(index)
+    return list(groups.values())
+
+
+def order_page(
+    session: Session,
+    migration: Migration,
+    playlist: Playlist,
+    *,
+    view: OrderView,
+    display: OrderFilter,
+    offset: int,
+    limit: int,
+    copy_likes: bool,
+) -> tuple[dict, dict[int, dict]]:
+    """Number the complete destination before filtering or slicing the source."""
+    sources, likes_id = source_playlists(session, migration)
+    if playlist.id not in {p.id for p in sources}:
+        raise ApiError(404, "migration_collection_not_found")
+    likes = playlist.id == likes_id
+    collection = PlannedCollection(
+        playlist_id=playlist.id,
+        source_playlist_id=playlist.source_playlist_id,
+        name=playlist.name,
+    )
+    _positions(session, migration.id, {playlist.id: collection})
+    destinations = _destinations(
+        collection, playlist, likes=likes, copy_likes=copy_likes
+    )
+    ordered = destinations[-1].kind == "private_playlist"
+    if not ordered and view == "spotify":
+        raise ApiError(400, "import_likes_unordered")
+    target = {
+        source: index for index, source in enumerate(destinations[-1].source_positions)
+    }
+    repeats = Counter(
+        p.source_track_id for p in collection.positions if p.source_track_id is not None
+    )
+    visible = []
+    for pos in collection.positions:
+        included = pos.source_position in target
+        if (view == "spotify" or display == "ready") and not included:
+            continue
+        if display == "gaps" and included:
+            continue
+        if display == "repeats" and repeats[pos.source_track_id] < 2:
+            continue
+        visible.append(pos)
+    page = {}
+    for pos in visible[offset : offset + limit]:
+        source = pos.source_position
+        page[source] = {
+            "target_position": target.get(source) if ordered else None,
+            "decision": "DUPLICATE_LIKE"
+            if pos.decision == "READY" and source not in target
+            else pos.decision,
+            "error": pos.error,
+            "occurrences": repeats[pos.source_track_id],
+        }
+    return {
+        "total": len(visible),
+        "source_total": len(collection.positions),
+        "destination_total": len(target),
+        "ordered": ordered,
+        "liked_total": len(destinations[0].source_positions) if likes else None,
+    }, page
+
+
+def plan_collections(
+    session: Session,
+    migration: Migration,
+    *,
+    copy_likes_to_playlist: bool = False,
+    require_complete: bool = True,
+) -> list[PlannedCollection]:
+    sources, likes_id = source_playlists(session, migration)
     if require_complete and (
         not sources or any(playlist.status != "FETCHED" for playlist in sources)
     ):

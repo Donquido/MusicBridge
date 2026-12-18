@@ -17,9 +17,15 @@ const number = new Intl.NumberFormat("ru-RU");
 
 export function ImportPreviewDialog({
   id,
+  copy,
+  setCopy,
+  onOrder,
   onClose,
 }: {
   id: number;
+  copy?: boolean;
+  setCopy: (copy: boolean) => void;
+  onOrder?: (playlistId: number) => void;
   onClose: () => void;
 }) {
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -31,7 +37,7 @@ export function ImportPreviewDialog({
 
   useEffect(() => {
     const controller = new AbortController();
-    reviewApi.preview(id, controller.signal).then(
+    reviewApi.preview(id, controller.signal, copy).then(
       (result) => {
         if (!controller.signal.aborted) setPreview(result);
       },
@@ -40,7 +46,7 @@ export function ImportPreviewDialog({
       },
     );
     return () => controller.abort();
-  }, [attempt, id]);
+  }, [attempt, id, copy]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,7 +69,7 @@ export function ImportPreviewDialog({
     setSubmitting(true);
     setConfirmationError("");
     try {
-      setPreview(await reviewApi.confirm(id, preview.preview_token));
+      setPreview(await reviewApi.confirm(id, preview.preview_token, copy));
     } catch (error) {
       setConfirmationError(asMessage(error));
       setPreview(null);
@@ -146,6 +152,45 @@ export function ImportPreviewDialog({
                     · готовы {number.format(collection.ready_positions)} из{" "}
                     {number.format(collection.total_positions)}
                   </span>
+                  <p className="muted small">
+                    Пропуски ·{" "}
+                    {number.format(
+                      collection.total_positions - collection.ready_positions,
+                    )}
+                  </p>
+                  {!preview.confirmed && onOrder && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={() => onOrder(collection.playlist_id)}
+                    >
+                      Порядок треков
+                    </Button>
+                  )}
+                  {collection.destinations.some(
+                    (d) => d.kind === "liked_songs",
+                  ) && (
+                    <>
+                      <p className="muted small">
+                        В Liked Songs порядок задаёт Spotify. Повторы
+                        сохраняются только в приватной копии.
+                      </p>
+                      {!preview.confirmed && (
+                        <label className="choice">
+                          <input
+                            type="checkbox"
+                            disabled={submitting}
+                            checked={collection.destinations.some(
+                              (d) => d.kind === "private_playlist",
+                            )}
+                            onChange={(e) => setCopy(e.target.checked)}
+                          />
+                          Создать приватную копию лайков в исходном порядке
+                        </label>
+                      )}
+                    </>
+                  )}
                   <ul>
                     {collection.destinations.map((destination) => (
                       <li key={destination.kind}>

@@ -5,6 +5,7 @@ import { ApiRequestError, asMessage } from "./api";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
 import { ImportPreviewDialog } from "./import-preview-dialog";
+import { TrackOrderDialog } from "./track-order-dialog";
 import { MatchReviewDialog } from "./match-review-dialog";
 import { migrationHref } from "./migration-status";
 import {
@@ -54,6 +55,8 @@ export function MigrationReview({
   const [bulkError, setBulkError] = useState("");
   const [bulkFeedback, setBulkFeedback] = useState("");
   const [bulkPending, setBulkPending] = useState(false);
+  const [copy, setCopy] = useState<boolean>();
+  const [order, setOrder] = useState<number>();
   const [opened, setOpened] = useState<number | "preview" | null>(null);
 
   useEffect(() => {
@@ -173,6 +176,15 @@ export function MigrationReview({
       </a>
       <div className="review-page-heading">
         <h1>Проверка совпадений</h1>
+        {editable && page?.order_playlists?.length ? (
+          <Button
+            variant="outline"
+            disabled={locked}
+            onClick={() => setOrder(page.order_playlists?.[0]?.id)}
+          >
+            Порядок треков
+          </Button>
+        ) : null}
         {online && (
           <Button disabled={locked} onClick={() => setOpened("preview")}>
             Предпросмотр импорта
@@ -488,8 +500,33 @@ export function MigrationReview({
           onClose={() => setOpened(null)}
         />
       )}
-      {opened === "preview" && (
+      {order !== undefined && page?.order_playlists && (
+        <TrackOrderDialog
+          id={id}
+          initial={order}
+          playlists={page.order_playlists}
+          copy={copy ?? page.copy_likes_to_playlist ?? false}
+          setCopy={setCopy}
+          editable={editable}
+          waitMessage={waitMessage}
+          onChanged={reload}
+          onClose={() => setOrder(undefined)}
+          onPreview={
+            online
+              ? () => {
+                  setOrder(undefined);
+                  setOpened("preview");
+                }
+              : undefined
+          }
+        />
+      )}
+      {opened === "preview" && order === undefined && (
         <ImportPreviewDialog
+          key={String(copy)}
+          copy={copy}
+          setCopy={setCopy}
+          onOrder={page?.order_playlists?.length ? setOrder : undefined}
           id={id}
           onClose={() => {
             setOpened(null);

@@ -1172,3 +1172,112 @@ fieldset {
   opacity: 0.14;
   border-radius: 4px;
 }
+
+.order-scroll {
+  position: relative;
+  max-height: 48dvh;
+}
+.order-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--soft);
+}
+.order-table td {
+  overflow-wrap: anywhere;
+}
+.order-table td:first-child,
+.order-table th {
+  white-space: nowrap;
+}
+.order-table td span:not(.order-mobile-label) {
+  display: block;
+}
+.order-ready {
+  color: var(--green-fg);
+  font-weight: 650;
+}
+.order-table .is-affected,
+.order-affected {
+  background: var(--green-bg);
+  color: var(--green-fg);
+}
+.order-table [data-jump] {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.order-affected {
+  padding: 10px;
+  max-height: 110px;
+  overflow: auto;
+  border-radius: 8px;
+}
+.order-footer {
+  justify-content: space-between;
+}
+.order-likes .choice {
+  margin-top: 8px;
+}
+.order-filters > * {
+  min-width: 0;
+}
+.order-filters select,
+.order-filters input {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--foreground);
+}
+.order-mobile-label {
+  display: none;
+}
+@media (max-width: 740px) {
+  .order-table,
+  .order-table tbody {
+    display: block;
+    min-width: 0;
+  }
+  .order-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .order-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 12px;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .order-table tbody td {
+    grid-column: 1/-1;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+  }
+  .order-table [data-label],
+  .order-table .order-mobile-label {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .order-table [data-label]::before {
+    content: attr(data-label) " · № ";
+  }
+  .order-table [data-label="Spotify"],
+  .order-table .order-mobile-label {
+    margin-top: 5px;
+  }
+  .order-table tbody .order-state {
+    grid-column: 1;
+    font-size: 13px;
+    margin-top: 8px;
+  }
+  .order-table tbody .order-action {
+    grid-column: 2;
+    margin-top: 8px;
+  }
+}

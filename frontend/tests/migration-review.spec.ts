@@ -192,6 +192,62 @@ async function mockReview(page: Page, padded = false, offline = false) {
       });
     }
     if (method === "GET" && pathname === "/api/migrations/9/tracks") {
+      if (searchParams.has("order_view")) {
+        const pid = Number(searchParams.get("playlist_id"));
+        const ordered =
+          pid !== 1 || searchParams.get("copy_likes_to_playlist") === "true";
+        const sequence =
+          pid === 3
+            ? []
+            : pid === 4
+              ? Array<number>(105).fill(103)
+              : [103, 101, 103, 102];
+        let count = 0;
+        const positions = sequence.map((key, position) => {
+          const match = rows.get(key)!;
+          const ready = match.status === "MATCHED";
+          return {
+            position,
+            track: match.track,
+            match,
+            occurrences: key === 103 ? 2 : 1,
+            decision: ready ? "READY" : match.status,
+            target_position: ready ? count++ : null,
+          };
+        });
+        const items = positions
+          .filter(
+            (p) =>
+              searchParams.get("order_view") !== "spotify" ||
+              p.decision === "READY",
+          )
+          .filter(
+            (p) =>
+              searchParams.get("order_filter") !== "gaps" ||
+              p.decision !== "READY",
+          );
+        const start = Number(searchParams.get("offset"));
+        return route.fulfill({
+          json: {
+            total: items.length,
+            source_total: sequence.length,
+            ordered,
+            destination_total: count,
+            liked_total: pid === 1 ? 1 : null,
+            items: items.slice(start, start + 50),
+            affected: searchParams.has("changed_track_id")
+              ? [
+                  {
+                    playlist_id: 2,
+                    name: "Избранное",
+                    count: 2,
+                    positions: [0, 2],
+                  },
+                ]
+              : [],
+          },
+        });
+      }
       const filter = searchParams.get("status");
       const query = searchParams.get("q")?.toLocaleLowerCase("ru") ?? "";
       const after = Number(searchParams.get("after_track_id"));
@@ -220,6 +276,12 @@ async function mockReview(page: Page, padded = false, offline = false) {
         filtered.sort((a, b) => (a.confidence ?? 101) - (b.confidence ?? 101));
       return route.fulfill({
         json: {
+          order_playlists: [
+            { id: 2, name: "Избранное", likes: false },
+            { id: 1, name: "Мне нравится", likes: true },
+            { id: 3, name: "Пустой", likes: false },
+            { id: 4, name: "Длинный", likes: false },
+          ],
           migration_status: phase,
           local_review: offline,
           resume_at: offline ? "2027-01-01T10:00:00Z" : null,
@@ -582,4 +644,73 @@ test("stale local decision requires reloading the saved choice", async ({
   await expect(
     dialog.getByRole("button", { name: "Отменить решение" }),
   ).toBeEnabled();
+});
+
+test("compares repeats and gaps and recomputes order after a manual choice", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Порядок треков" }).click();
+  const order = page.getByRole("dialog", { name: "Порядок треков" });
+  await expect(order.locator("tbody tr")).toHaveCount(4);
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(
+    await order
+      .locator(".order-scroll")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(order.getByText("Нужно выбрать запись")).toBeVisible();
+  await order.getByRole("button", { name: "Как будет в Spotify" }).click();
+  await expect(order.locator("tbody tr")).toHaveCount(2);
+  await order.getByRole("button", { name: "Сравнение" }).click();
+  await order.getByLabel("Показать").selectOption("gaps");
+  await expect(order.locator("tbody tr")).toHaveCount(2);
+  await order.getByLabel("Показать").selectOption("all");
+  await order.getByRole("button", { name: "Проверить позицию 2" }).click();
+  const dialog = page.getByRole("dialog", { name: "Проверка трека" });
+  await dialog
+    .getByRole("button", { name: "Выбрать", exact: true })
+    .first()
+    .click();
+  await expect(dialog.getByText("Кандидат выбран.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await expect(order.getByText(/Одно решение/)).toBeVisible();
+  await expect(
+    order.locator("tbody tr").nth(2).locator("td").nth(2),
+  ).toHaveText("3");
+  await order.getByLabel("Плейлист", { exact: true }).selectOption("4");
+  await order.getByLabel("Исходный номер").fill("101");
+  await order.getByRole("button", { name: "Перейти" }).click();
+  await expect(order.locator("[data-jump] td").first()).toHaveText("101");
+  await order.getByLabel("Плейлист", { exact: true }).selectOption("3");
+  await expect(order.getByText("Плейлист пуст.")).toBeVisible();
+  expect(calls.some((c) => c.path.endsWith("/import"))).toBeFalsy();
+});
+
+test("opens likes from the summary and requests a fresh preview for a private copy", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Предпросмотр импорта" }).click();
+  const preview = page.getByRole("dialog", { name: "Сводка импорта" });
+  await preview.getByRole("button", { name: "Порядок треков" }).click();
+  const order = page.getByRole("dialog", { name: "Порядок треков" });
+  await expect(order.getByLabel("Плейлист", { exact: true })).toHaveValue("1");
+  const compact = order.getByRole("button", { name: "Как будет в Spotify" });
+  await expect(compact).toBeDisabled();
+  await order.getByLabel("Создать приватную копию лайков").check();
+  await compact.click();
+  await expect(order.getByText(/В плейлисте · 2/)).toBeVisible();
+  await order.getByRole("button", { name: "К сводке импорта" }).click();
+  await expect(preview.getByRole("checkbox")).toBeChecked();
+  expect(
+    calls
+      .filter((c) => c.path.endsWith("/preview"))
+      .at(-1)
+      ?.params.get("copy_likes_to_playlist"),
+  ).toBe("true");
+  expect(calls.some((c) => c.path.endsWith("/import"))).toBeFalsy();
 });

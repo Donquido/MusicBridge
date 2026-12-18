@@ -458,3 +458,145 @@ def test_reselecting_same_candidate_invalidates_preview(api):
         result.status_code == 409
         and result.json()["error"]["code"] == "import_preview_changed"
     )
+
+
+def order(api, playlist_id=2, view="compare", **params):
+    response = api.get(
+        "/api/migrations/1/tracks",
+        params={"playlist_id": playlist_id, "order_view": view, **params},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_order_matches_import_with_repeats_and_late_choice(api):
+    with api.app.state.migration_worker.write() as session:
+        session.add(
+            Playlist(
+                id=4,
+                migration_id=1,
+                source_playlist_id="9",
+                name="A B A C",
+                status="FETCHED",
+            )
+        )
+        session.flush()
+        session.add_all(
+            PlaylistItem(playlist_id=4, position=i, track_id=t)
+            for i, t in enumerate([1, 3, 1, 2])
+        )
+        session.get_one(Match, 2).target_track_id = "C" * 22
+    resolve_review(api)
+    compare = order(api, 4)
+    assert [r["target_position"] for r in compare["items"]] == [0, None, 1, 2]
+    assert [r["position"] for r in order(api, 4, order_filter="repeats")["items"]] == [
+        0,
+        2,
+    ]
+    assert order(api, 4, order_filter="gaps")["items"][0]["decision"] == "SKIPPED"
+    compact = order(api, 4, "spotify", limit=2, offset=1)
+    assert compact["total"] == 3
+    assert [(r["position"], r["target_position"]) for r in compact["items"]] == [
+        (2, 1),
+        (3, 2),
+    ]
+    resolve_review(api, "select")
+    updated = order(api, 4, "spotify", changed_track_id=1)
+    assert [(g["playlist_id"], g["positions"]) for g in updated["affected"]] == [
+        (1, [0]),
+        (2, [0, 3]),
+        (4, [0, 2]),
+    ]
+    assert [r["match"]["target_track_id"] for r in updated["items"]] == [
+        TRACK_A,
+        TRACK_B,
+        TRACK_A,
+        "C" * 22,
+    ]
+    assert [r["target_position"] for r in updated["items"]] == [0, 1, 2, 3]
+    assert stored_plan(api) is None
+    preview = api.get(PREVIEW).json()
+    assert (
+        preview["collections"][-1]["destinations"][0]["item_count"]
+        == updated["destination_total"]
+    )
+    assert api.post(IMPORT, json={"preview_token": preview["preview_token"]}).is_success
+    assert stored_plan(api)["plan"]["collections"][-1]["destinations"][0][
+        "source_positions"
+    ] == [0, 1, 2, 3]
+
+
+def test_order_likes_empty_and_missing_slots(api):
+    likes = order(api, 1)
+    assert not likes["ordered"] and likes["destination_total"] == 1
+    assert all(r["target_position"] is None for r in likes["items"])
+    assert likes["items"][1]["decision"] == "DUPLICATE_LIKE"
+    assert (
+        likes["items"][4]["track"] is None
+        and likes["items"][4]["decision"] == "UNAVAILABLE"
+    )
+    copy = order(api, 1, "spotify", copy_likes_to_playlist=True)
+    assert copy["total"] == 2 and copy["liked_total"] == 1
+    assert [r["target_position"] for r in copy["items"]] == [0, 1]
+    assert order(api, 3)["items"] == []
+    assert order(api, 2)["items"][-1]["error"] == "target_track_missing"
+    assert stored_plan(api) is None
+
+
+def test_order_10000_positions_keeps_absolute_numbers_across_pages(api):
+    with api.app.state.migration_worker.write() as session:
+        session.execute(
+            PlaylistItem.__table__.insert(),
+            [
+                {"playlist_id": 3, "track_id": 5 if i == 49 else 1, "position": i}
+                for i in range(10000)
+            ],
+        )
+    compare = order(api, 3, limit=2, offset=49)
+    assert compare["source_total"] == 10000
+    assert [r["target_position"] for r in compare["items"]] == [None, 49]
+    page = order(api, 3, "spotify", limit=50, offset=9950, changed_track_id=1)
+    assert page["total"] == 9999 and len(page["items"]) == 49
+    assert page["items"][-1]["target_position"] == 9998
+    assert (
+        page["items"][-1]["position"] == 9999
+        and page["items"][-1]["occurrences"] == 9999
+    )
+    assert (
+        page["affected"][-1]["count"] == 9999
+        and len(page["affected"][-1]["positions"]) == 8
+    )
+    assert order(api, 3, order_filter="gaps")["total"] == 1
+
+
+def test_order_private_copy_selection_is_part_of_confirmation(api):
+    resolve_review(api)
+    default = api.get(PREVIEW).json()
+    response = api.get(PREVIEW, params={"copy_likes_to_playlist": True}).json()
+    assert response["preview_token"] != default["preview_token"]
+    like_copy = order(api, 1, "spotify", copy_likes_to_playlist=True)
+    assert (
+        response["collections"][0]["destinations"][1]["item_count"]
+        == like_copy["total"]
+    )
+    assert (
+        api.post(
+            IMPORT,
+            json={
+                "preview_token": default["preview_token"],
+                "copy_likes_to_playlist": True,
+            },
+        ).status_code
+        == 409
+    )
+    assert stored_plan(api) is None
+    assert api.post(
+        IMPORT,
+        json={
+            "preview_token": response["preview_token"],
+            "copy_likes_to_playlist": True,
+        },
+    ).is_success
+    assert stored_plan(api)["plan"]["collections"][0]["destinations"][1][
+        "source_positions"
+    ] == [row["position"] for row in like_copy["items"]]
