@@ -194,6 +194,8 @@ class Match(Base):
     reasons: Mapped[list[str]] = mapped_column(
         JSON, default=list, server_default=text("'[]'")
     )
+    decision_version: Mapped[int] = mapped_column(server_default=text("0"))
+    pending_spotify_id: Mapped[str | None]
     search_attempts: Mapped[int] = mapped_column(server_default=text("0"))
 
 

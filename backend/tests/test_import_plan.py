@@ -443,3 +443,18 @@ def test_saved_liked_copy_is_used_by_default_in_preview_and_confirmation(
     assert overridden["preview_token"] != standard["preview_token"]
     result = api.post(IMPORT, json={"preview_token": standard["preview_token"]})
     assert result.status_code == 200 and result.json()["copy_likes_to_playlist"] is True
+
+
+def test_reselecting_same_candidate_invalidates_preview(api):
+    resolve_review(api, "select")
+    token = api.get(PREVIEW).json()["preview_token"]
+    assert (
+        api.patch("/api/matches/3", json={"action": "reset", "version": 1}).status_code
+        == 200
+    )
+    resolve_review(api, "select")
+    result = api.post(IMPORT, json={"preview_token": token})
+    assert (
+        result.status_code == 409
+        and result.json()["error"]["code"] == "import_preview_changed"
+    )

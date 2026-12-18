@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect, select
+from sqlalchemy import MetaData, Table, inspect, select
 from sqlalchemy.orm import Session
 
 from app.database.engine import create_database_engine
@@ -857,13 +857,17 @@ def test_old_attempts_are_frozen_separately_from_new_searches(
     command.downgrade(config, "0008")
     engine = api.app.state.database_engine
     with Session(engine) as session, session.begin():
-        session.add(
-            Match(
-                migration_id=migration_id,
-                track_id=1,
-                status="NOT_FOUND",
-                search_attempts=5,
-            )
+        old_matches = Table("matches", MetaData(), autoload_with=engine)
+        session.execute(
+            old_matches.insert(),
+            {
+                "migration_id": migration_id,
+                "track_id": 1,
+                "status": "NOT_FOUND",
+                "search_attempts": 5,
+                "manually_selected": False,
+                "candidates": [],
+            },
         )
     command.upgrade(config, "head")
     path = f"/api/migrations/{migration_id}"
@@ -897,6 +901,8 @@ def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Moc
         migration.current_track_id = 988
         migration.error_message = "spotify_quota_exceeded"
         migration.resume_at = deadline
+        old_matches = Table("matches", MetaData(), autoload_with=engine)
+        rows = []
         track_id = 0
         for status, n, attempts in [
             ("MATCHED", 482, 1),
@@ -909,17 +915,20 @@ def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Moc
         ]:
             for _ in range(n):
                 track_id += 1
-                session.add(
-                    Match(
-                        migration_id=mid,
-                        track_id=track_id,
-                        status=status,
-                        search_attempts=attempts,
-                        error_message="spotify_quota_exceeded"
+                rows.append(
+                    {
+                        "manually_selected": False,
+                        "candidates": [],
+                        "migration_id": mid,
+                        "track_id": track_id,
+                        "status": status,
+                        "search_attempts": attempts,
+                        "error_message": "spotify_quota_exceeded"
                         if status == "ERROR"
                         else None,
-                    )
+                    }
                 )
+        session.execute(old_matches.insert(), rows)
     command.upgrade(config, "head")
     path = f"/api/migrations/{mid}/progress"
     data = api.get(path).json()
@@ -1809,3 +1818,83 @@ def test_cache_version_removed_in_new_snapshot():
     )
     _apply_metadata(track, entry, None)
     assert "version" not in track.source_metadata
+
+
+def test_offline_review_resolves_pending_and_defers_next(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(
+        api, source_track(), source_track("22"), defer=True
+    )
+    url = f"/api/migrations/{mid}"
+    upstream.side_effect = [
+        page(wire(CACHED_ID, external_ids={}, name="Other")),
+        page(),
+        page(wire(OTHER_ID)),
+    ]
+    api.post(url + "/start")
+    wait_for_migration(api, mid, "PAUSED")
+    rows = api.get(url + "/tracks?status=attention").json()["items"]
+    first, second = [r["match"] for r in rows]
+    assert first["status"] == second["status"] == "PENDING"
+    assert (
+        api.patch(
+            f"/api/matches/{first['id']}",
+            json={
+                "action": "select",
+                "candidate_id": CACHED_ID,
+                "version": first["version"],
+            },
+        ).status_code
+        == 200
+    )
+    assert api.get(url + "/tracks?status=attention").json()["total"] == 1
+    assert upstream.call_count == 2
+    api.post(url + "/resume")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert [r["match"]["target_track_id"] for r in results(api, mid, playlists[0])] == [
+        CACHED_ID,
+        OTHER_ID,
+    ]
+    assert upstream.call_count == 3
+
+
+def test_pause_during_extended_page_preserves_manual_choice(
+    api, upstream, wait_for_migration
+):
+    mid, playlists = two_pass_snapshot(api, source_track())
+    started, release = Event(), Event()
+    url = f"/api/migrations/{mid}"
+
+    def respond(request):
+        if request.url.params["q"].startswith("isrc:"):
+            return page(wire(CACHED_ID, external_ids={}, name="Other"))
+        started.set()
+        assert release.wait(5)
+        return page(wire(OTHER_ID))
+
+    upstream.side_effect = respond
+    api.post(url + "/start")
+    try:
+        assert started.wait(3)
+        assert api.post(url + "/pause").status_code == 200
+        row = results(api, mid, playlists[0])[0]["match"]
+        assert row["status"] == "PENDING"
+        saved = api.patch(
+            f"/api/matches/{row['id']}",
+            json={
+                "version": row["version"],
+                "action": "select",
+                "candidate_id": CACHED_ID,
+            },
+        )
+        assert saved.status_code == 200
+    finally:
+        release.set()
+    api.app.state.migration_worker.wait_for_migrations({mid})
+    api.post(url + "/resume")
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    result = results(api, mid, playlists[0])[0]["match"]
+    assert result["manually_selected"] and result["target_track_id"] == CACHED_ID
+    assert result["version"] == saved.json()["version"]
+    assert upstream.call_count == 2

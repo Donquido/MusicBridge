@@ -9,7 +9,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    ValidationError,
     model_validator,
 )
 from sqlalchemy import select
@@ -19,38 +18,45 @@ from app.api.connections import active_connection
 from app.api.errors import ApiError
 from app.api.spotify_auth import spotify_read_session
 from app.database.models import Match, Migration, Track
-from app.matching.scorer import MatchStatus, score_candidate
-from app.matching.search import search_candidates, spotify_candidate
-from app.providers.spotify import RequestBudget, SpotifyError
-from app.providers.spotify_search import SpotifyTrack
+from app.matching.search import search_candidates
+from app.providers.spotify import SpotifyError
 from app.services import match_cache
 from app.services.cache_history import plan_history
 from app.services.matching import (
-    MAX_SAVED_CANDIDATES,
-    candidate_summary,
     match_summary,
     outcome_fields,
     source_track,
     track_summary,
 )
+from app.services.review import (
+    TRACK_ID,
+    local_review,
+    read_reference,
+    update_decision,
+    with_selected,
+)
 from app.services.spotify_usage import meter_spotify, record_candidate_hit
 
 router = APIRouter(prefix="/api", tags=["matches"])
-_TRACK_ID = r"[A-Za-z0-9]{22}"
 _TRACK_PATH = re.compile(
-    rf"/(?:intl-[A-Za-z]{{2}}(?:-[A-Za-z]{{2}})?/)?track/({_TRACK_ID})/?"
+    rf"/(?:intl-[A-Za-z]{{2}}(?:-[A-Za-z]{{2}})?/)?track/({TRACK_ID})/?"
 )
 Nonblank = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)
 ]
 
 
-class SelectCandidate(BaseModel):
+class Versioned(BaseModel):
+    version: int | None = Field(default=None, ge=0, strict=True)
+
+
+class SelectCandidate(Versioned):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["select"]
     candidate_id: Nonblank | None = None
     spotify_track: Nonblank | None = None
+    local_only: bool = False
 
     @model_validator(mode="after")
     def validate_choice(self) -> Self:
@@ -59,26 +65,27 @@ class SelectCandidate(BaseModel):
         return self
 
 
-class ReviewDecision(BaseModel):
+class ReviewDecision(Versioned):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["skip", "reset"]
 
 
-class MatchSearch(BaseModel):
+class MatchSearch(Versioned):
     model_config = ConfigDict(extra="forbid")
 
     query: Nonblank | None = None
 
 
 class MatchSelection(BaseModel):
+    versions: dict[int, int] = Field(default_factory=dict)
     match_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(
         min_length=1, max_length=100
     )
 
 
 def _track_id(reference: str) -> str:
-    uri = re.fullmatch(rf"spotify:track:({_TRACK_ID})", reference)
+    uri = re.fullmatch(rf"spotify:track:({TRACK_ID})", reference)
     if uri:
         return uri[1]
     try:
@@ -98,13 +105,24 @@ def _match(session: Session, match_id: int) -> Match:
     return match
 
 
-def _reviewable(session: Session, migration_id: int) -> Migration:
+def _reviewable(
+    session: Session, migration_id: int, *, local: bool = False
+) -> Migration:
     migration = session.get(Migration, migration_id)
     if migration is None:
         raise ApiError(404, "migration_not_found")
-    if migration.status != "AWAITING_REVIEW":
+    if local and local_review(migration):
+        return migration
+    if migration.status != "AWAITING_REVIEW" or migration.confirmed_import is not None:
         raise ApiError(409, "migration_review_unavailable")
     return migration
+
+
+def _check_version(
+    match: Match, version: int | None, *, required: bool = False
+) -> None:
+    if (required or version is not None) and version != match.decision_version:
+        raise ApiError(409, "match_version_conflict")
 
 
 def _detail(match: Match, track: Track) -> dict[str, object]:
@@ -116,64 +134,6 @@ def _detail(match: Match, track: Track) -> dict[str, object]:
             "versions": sorted(source_track(track).normalized.versions),
         },
     }
-
-
-def _update_decision(match: Match, action: str, candidate: dict | None = None) -> None:
-    match.error_message = None
-    match.manually_selected = action != "reset"
-    match.target_track_id = None
-    match.confidence = None
-    if candidate is not None:
-        if candidate.get("is_playable") is False or candidate.get("restriction"):
-            raise ApiError(409, "spotify_track_unavailable")
-        match.status = MatchStatus.MATCHED
-        match.target_track_id = candidate["id"]
-        match.confidence = candidate.get("score")
-        match.reasons = ["manual_selection"]
-    elif action == "skip":
-        match.status = "SKIPPED"
-        match.reasons = ["manual_skip"]
-    else:
-        match.status = MatchStatus.REVIEW_REQUIRED
-        match.reasons = []
-
-
-def _read_candidate(
-    track_id: str, match_id: int, request: Request
-) -> dict[str, object]:
-    with Session(request.app.state.database_engine) as session:
-        match = _match(session, match_id)
-        migration = _reviewable(session, match.migration_id)
-        connection_id = migration.target_connection_id
-        source = source_track(session.get_one(Track, match.track_id))
-    settings = request.app.state.settings
-    budget = RequestBudget(settings.match_max_search_attempts)
-    with (
-        meter_spotify(
-            request.app.state.database_engine, match.migration_id, manual=True
-        ),
-        spotify_read_session(connection_id, request) as reader,
-    ):
-        response = reader.get(f"/tracks/{track_id}", {}, budget=budget)
-    try:
-        candidate = SpotifyTrack.model_validate_json(response.content)
-    except ValidationError:
-        raise SpotifyError(502, "spotify_invalid_response") from None
-    if candidate.id is None or not re.fullmatch(_TRACK_ID, candidate.id):
-        raise SpotifyError(502, "spotify_invalid_response")
-    assessment = score_candidate(
-        source, spotify_candidate(candidate, candidate.id), settings.match_thresholds
-    )
-    if assessment.candidate.available is False:
-        raise ApiError(409, "spotify_track_unavailable")
-    return candidate_summary(candidate, assessment)
-
-
-def _with_selected(candidates: list[dict], selected: dict) -> list[dict]:
-    others = [
-        candidate for candidate in candidates if candidate.get("id") != selected["id"]
-    ]
-    return [selected, *others[: MAX_SAVED_CANDIDATES - 1]]
 
 
 @router.get("/matches/{match_id}")
@@ -191,50 +151,85 @@ def update_match(
     ],
     request: Request,
 ) -> dict[str, object]:
+    worker = request.app.state.migration_worker
     candidate = None
-    if isinstance(decision, SelectCandidate) and decision.spotify_track is not None:
-        candidate = _read_candidate(
-            _track_id(decision.spotify_track), match_id, request
-        )
+    reference = None
+    expected = decision.version
+    if isinstance(decision, SelectCandidate) and decision.spotify_track:
+        reference = _track_id(decision.spotify_track)
+        with Session(request.app.state.database_engine) as session:
+            match = _match(session, match_id)
+            job = _reviewable(session, match.migration_id, local=True)
+            offline = local_review(job)
+            _check_version(match, expected, required=offline)
+            expected = match.decision_version
+            if decision.local_only and not offline:
+                raise ApiError(409, "migration_review_unavailable")
+            connection = job.target_connection_id
+            mid = job.id
+            source = source_track(session.get_one(Track, match.track_id))
+        if not offline:
+            settings = request.app.state.settings
+            with (
+                meter_spotify(worker.engine, mid, manual=True),
+                spotify_read_session(connection, request) as reader,
+            ):
+                candidate = read_reference(
+                    reader,
+                    reference,
+                    source,
+                    settings.match_thresholds,
+                    settings.match_max_search_attempts,
+                )
 
-    with request.app.state.migration_worker.write() as session:
+    with worker.write() as session:
         match = _match(session, match_id)
-        _reviewable(session, match.migration_id)
+        job = _reviewable(session, match.migration_id, local=True)
+        _check_version(match, expected, required=local_review(job))
+        track = session.get_one(Track, match.track_id)
         if isinstance(decision, SelectCandidate):
             if candidate is not None:
-                match.candidates = _with_selected(match.candidates, candidate)
+                match.candidates = with_selected(match.candidates, candidate)
             else:
                 candidate = next(
                     (
                         item
                         for item in match.candidates
-                        if item.get("id") == decision.candidate_id
+                        if item.get("id") == (reference or decision.candidate_id)
                     ),
                     None,
                 )
+                if reference and candidate is None:
+                    if not local_review(job):
+                        raise ApiError(409, "migration_review_unavailable")
+                    update_decision(match, "reset")
+                    match.pending_spotify_id = reference
+                    match.reasons = ["reference_pending"]
+                    return _detail(match, track)
                 if candidate is None:
                     raise ApiError(404, "match_candidate_not_found")
-        _update_decision(match, decision.action, candidate)
-        track = session.get_one(Track, match.track_id)
+                record_candidate_hit(session, match.migration_id)
+        update_decision(match, decision.action, candidate)
         if candidate is not None:
             match_cache.remember(
                 session, match, track, request.app.state.settings.match_thresholds
             )
         elif decision.action == "reset":
-            match_cache.forget(
-                session, session.get_one(Migration, match.migration_id), track
-            )
-        if isinstance(decision, SelectCandidate) and decision.candidate_id is not None:
-            record_candidate_hit(session, match.migration_id)
+            match_cache.forget(session, job, track)
         return _detail(match, track)
 
 
 def _search_match(
-    match_id: int, request: Request, query: str | None = None
+    match_id: int,
+    request: Request,
+    query: str | None = None,
+    version: int | None = None,
 ) -> dict[str, object]:
     with Session(request.app.state.database_engine) as session:
         match = _match(session, match_id)
         connection_id = _reviewable(session, match.migration_id).target_connection_id
+        _check_version(match, version)
+        started_version = match.decision_version
         source = source_track(session.get_one(Track, match.track_id))
 
     settings = request.app.state.settings
@@ -259,6 +254,11 @@ def _search_match(
         match = _match(session, match_id)
         job = _reviewable(session, match.migration_id)
         track = session.get_one(Track, match.track_id)
+        if match.decision_version != started_version and (
+            version is not None or not match.manually_selected
+        ):
+            raise ApiError(409, "match_version_conflict")
+        match.decision_version += 1
         match_cache.observe_availability(session, job, track, fields["candidates"])
         if match.manually_selected:
             selected = next(
@@ -271,7 +271,7 @@ def _search_match(
                 None,
             )
             match.candidates = (
-                _with_selected(fields["candidates"], selected)
+                with_selected(fields["candidates"], selected)
                 if selected
                 else fields["candidates"]
             )
@@ -288,14 +288,21 @@ def repeat_search(
     match_id: int, request: Request, search: MatchSearch | None = None
 ) -> dict[str, object]:
     return _search_match(
-        match_id, request, search.query if search is not None else None
+        match_id,
+        request,
+        search.query if search is not None else None,
+        search.version if search else None,
     )
 
 
 def _selected_matches(
-    session: Session, migration_id: int, selection: MatchSelection
+    session: Session,
+    migration_id: int,
+    selection: MatchSelection,
+    *,
+    local: bool = False,
 ) -> list[Match]:
-    _reviewable(session, migration_id)
+    job = _reviewable(session, migration_id, local=local)
     ids = list(dict.fromkeys(selection.match_ids))
     matches = {
         match.id: match
@@ -305,6 +312,12 @@ def _selected_matches(
     }
     if len(matches) != len(ids):
         raise ApiError(404, "match_not_found")
+    for match_id in ids:
+        _check_version(
+            matches[match_id],
+            selection.versions.get(match_id),
+            required=local_review(job) or bool(selection.versions),
+        )
     return [matches[match_id] for match_id in ids]
 
 
@@ -313,9 +326,9 @@ def skip_selected(
     migration_id: int, selection: MatchSelection, request: Request
 ) -> dict[str, object]:
     with request.app.state.migration_worker.write() as session:
-        matches = _selected_matches(session, migration_id, selection)
+        matches = _selected_matches(session, migration_id, selection, local=True)
         for match in matches:
-            _update_decision(match, "skip")
+            update_decision(match, "skip")
         return {"updated_match_ids": [match.id for match in matches]}
 
 
@@ -330,7 +343,7 @@ def search_selected(
     updated = []
     for match_id in ids:
         try:
-            _search_match(match_id, request)
+            _search_match(match_id, request, version=selection.versions.get(match_id))
         except (SpotifyError, ApiError) as exc:
             headers = (
                 exc.headers

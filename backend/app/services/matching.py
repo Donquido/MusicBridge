@@ -54,7 +54,9 @@ def waiting_match():
     return (Match.status == "ERROR") & Match.error_message.in_(WAIT_STATES)
 
 
-def _pending_ids(migration_id: int) -> Select[tuple[int]]:
+def _pending_ids(
+    migration_id: int, *, include_references: bool = False
+) -> Select[tuple[int]]:
     saved = select(Match.track_id).where(
         Match.migration_id == migration_id,
         Match.manually_selected
@@ -63,6 +65,8 @@ def _pending_ids(migration_id: int) -> Select[tuple[int]]:
             & (Match.error_message.is_(None) | ~waiting_match())
         ),
     )
+    if include_references:
+        saved = saved.where(Match.pending_spotify_id.is_(None))
     return (
         select(Track.id)
         .join(PlaylistItem, PlaylistItem.track_id == Track.id)
@@ -75,7 +79,9 @@ def _pending_ids(migration_id: int) -> Select[tuple[int]]:
 def pending_count(session: Session, migration_id: int) -> int:
     return (
         session.scalar(
-            select(func.count()).select_from(_pending_ids(migration_id).subquery())
+            select(func.count()).select_from(
+                _pending_ids(migration_id, include_references=True).subquery()
+            )
         )
         or 0
     )
@@ -190,7 +196,7 @@ def _save_outcome(
     outcome: SearchOutcome,
     *,
     provisional: bool = False,
-) -> None:
+) -> bool:
     fields = outcome_fields(outcome)
     statement = insert(Match).values(
         migration_id=migration_id,
@@ -198,14 +204,18 @@ def _save_outcome(
         manually_selected=False,
         **{**fields, "status": "PENDING" if provisional else fields["status"]},
     )
-    session.execute(
+    updated = session.execute(
         statement.on_conflict_do_update(
             index_elements=["migration_id", "track_id"],
-            set_={field: statement.excluded[field] for field in fields},
+            set_={
+                **{field: statement.excluded[field] for field in fields},
+                "decision_version": Match.decision_version + 1,
+            },
             where=(waiting_match() | (Match.status == "PENDING"))
             & Match.manually_selected.is_(False),
         )
     )
+    return updated.rowcount > 0
 
 
 def _next_batch(
@@ -341,8 +351,10 @@ def _queued_page(
             row.last_error = error.code if error else None
         elif row is not None:
             session.delete(row)
-        _save_outcome(session, migration_id, track.id, outcome, provisional=provisional)
-        if not provisional and result.status == MatchStatus.MATCHED:
+        saved_result = _save_outcome(
+            session, migration_id, track.id, outcome, provisional=provisional
+        )
+        if saved_result and not provisional and result.status == MatchStatus.MATCHED:
             match = session.scalars(
                 select(Match).filter_by(migration_id=migration_id, track_id=track.id)
             ).one()
@@ -428,6 +440,8 @@ def match_summary(match: Match) -> dict[str, object]:
         "error": match.error_message,
         "reasons": match.reasons,
         "search_attempts": match.search_attempts,
+        "version": match.decision_version,
+        "pending_spotify_id": match.pending_spotify_id,
     }
 
 

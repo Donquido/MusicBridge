@@ -26,6 +26,7 @@ class PlannedPosition(BaseModel):
     source_position: int
     source_track_id: int | None
     match_id: int | None
+    decision_version: int = 0
     match_status: str | None
     manually_selected: bool
     decision: Decision
@@ -100,6 +101,7 @@ def _positions(
             PlaylistItem.track_id,
             PlaylistItem.available,
             Match.id,
+            Match.decision_version,
             Match.status,
             Match.manually_selected,
             Match.target_track_id,
@@ -122,6 +124,7 @@ def _positions(
         track,
         available,
         match,
+        version,
         status,
         manual,
         target,
@@ -135,6 +138,7 @@ def _positions(
                 source_position=position,
                 source_track_id=track,
                 match_id=match,
+                decision_version=version or 0,
                 match_status=status,
                 manually_selected=bool(manual),
                 decision=decision,

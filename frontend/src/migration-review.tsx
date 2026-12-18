@@ -88,7 +88,19 @@ export function MigrationReview({
     return () => controller.abort();
   }, [id, status, sort, offset, query, revision, attempt]);
 
-  const editable = page?.migration_status === "AWAITING_REVIEW";
+  const offline = Boolean(page?.local_review);
+  const online = page?.migration_status === "AWAITING_REVIEW";
+  const editable = online || offline;
+  const waitMessage = offline
+    ? (page?.migration_status === "PAUSED"
+        ? "Поиск на паузе."
+        : "Квота Spotify исчерпана.") +
+      (page?.resume_at
+        ? " Повтор возможен с " +
+          new Date(page.resume_at).toLocaleString("ru-RU") +
+          "."
+        : " Поиск доступен после возобновления задачи.")
+    : "";
   const ids =
     page?.items.flatMap((item) => (item.match ? [item.match.id] : [])) ?? [];
   const selectedIds = ids.filter((matchId) => selected.includes(matchId));
@@ -118,7 +130,19 @@ export function MigrationReview({
     setBulkFeedback("");
     setBulkError("");
     try {
-      const result = await reviewApi.bulk(id, action, selectedIds);
+      const versions = Object.fromEntries(
+        page?.items.flatMap(({ match }) =>
+          match && selectedIds.includes(match.id) && match.version !== undefined
+            ? [[match.id, match.version]]
+            : [],
+        ) ?? [],
+      );
+      const result = await reviewApi.bulk(
+        id,
+        action,
+        selectedIds,
+        Object.keys(versions).length ? versions : undefined,
+      );
       setSelected([]);
       setBulkFeedback(
         action === "skip"
@@ -149,12 +173,19 @@ export function MigrationReview({
       </a>
       <div className="review-page-heading">
         <h1>Проверка совпадений</h1>
-        {editable && (
+        {online && (
           <Button disabled={locked} onClick={() => setOpened("preview")}>
             Предпросмотр импорта
           </Button>
         )}
       </div>
+      {offline && (
+        <p role="status">
+          {waitMessage} Можно выбрать сохранённого кандидата без запросов к
+          Spotify. Отложенный трек останется в очереди, пропущенный не попадёт в
+          импорт.
+        </p>
+      )}
       {page && !editable && (
         <p className="muted">Решения доступны для просмотра.</p>
       )}
@@ -234,7 +265,7 @@ export function MigrationReview({
             <Button
               size="sm"
               variant="outline"
-              disabled={locked || !selectedIds.length}
+              disabled={offline || locked || !selectedIds.length}
               onClick={() => void bulk("search")}
             >
               Повторить поиск выбранных
@@ -319,7 +350,7 @@ export function MigrationReview({
                       ? "Посмотреть"
                       : match?.status === "MATCHED"
                         ? "Изменить"
-                        : match?.status === "NOT_FOUND"
+                        : !offline && match?.status === "NOT_FOUND"
                           ? "Найти"
                           : "Проверить";
                     return (
@@ -396,8 +427,10 @@ export function MigrationReview({
                           {scoreLabel(match?.confidence ?? candidate?.score)}
                         </td>
                         <td>
-                          {matchLabels[match?.status ?? "PENDING"] ??
-                            match?.status}
+                          {match?.pending_spotify_id
+                            ? "Проверка ссылки"
+                            : (matchLabels[match?.status ?? "PENDING"] ??
+                              match?.status)}
                         </td>
                         <td>
                           {matchId && (
@@ -450,6 +483,7 @@ export function MigrationReview({
           migrationId={id}
           initialMatchId={opened}
           editable={editable}
+          waitMessage={waitMessage}
           onChanged={reload}
           onClose={() => setOpened(null)}
         />

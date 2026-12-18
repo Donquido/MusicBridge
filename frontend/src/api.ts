@@ -140,7 +140,10 @@ const errors: Record<string, string> = {
   yandex_incomplete_collection: "Яндекс Музыка вернула неполную коллекцию.",
   match_not_found: "Результат сопоставления больше недоступен.",
   match_candidate_not_found: "Кандидат больше недоступен. Обнови список.",
-  migration_review_unavailable: "Решения можно менять на этапе проверки.",
+  match_version_conflict:
+    "Решение уже изменилось. Обнови данные и проверь новый выбор.",
+  migration_review_unavailable:
+    "Статус задачи изменился. Обнови страницу проверки.",
   spotify_track_reference_required: "Вставь ссылку или URI трека Spotify.",
   spotify_track_unavailable: "Этот трек недоступен в Spotify.",
   import_preview_changed:

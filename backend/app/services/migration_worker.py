@@ -21,17 +21,21 @@ from app.database.models import (
     WAITING_PLAYLIST_RESOLUTION,
     Match,
     Migration,
+    SearchQueue,
+    Track,
 )
 from app.database.queries import read_credentials
 from app.logging_config import logger
 from app.matching.search import SearchReader
 from app.providers import spotify, yandex
+from app.services import match_cache
 from app.services.import_plan import ConfirmedImport
 from app.services.liked_import import run_liked_import
 from app.services.matching import (
     BUDGET_EXHAUSTED,
     WAIT_STATES,
     run_matching,
+    source_track,
     waiting_match,
 )
 from app.services.playlist_creation import (
@@ -39,6 +43,7 @@ from app.services.playlist_creation import (
     run_playlist_creation,
 )
 from app.services.playlist_filling import run_playlist_filling
+from app.services.review import read_reference, update_decision, with_selected
 from app.services.source_snapshot import run_source
 from app.services.spotify_usage import meter_spotify
 
@@ -95,6 +100,10 @@ class MigrationWorker:
         ):
             return
         try:
+            if not {"decision_version", "pending_spotify_id"} <= {
+                c["name"] for c in schema.get_columns("matches")
+            }:
+                return
             columns = schema.get_columns("migrations")
             import_columns = schema.get_columns("import_items")
             playlist_columns = schema.get_columns("playlists")
@@ -209,6 +218,7 @@ class MigrationWorker:
                 )
                 .values(
                     status="REVIEW_REQUIRED",
+                    decision_version=Match.decision_version + 1,
                     error_message=None,
                     reasons=["legacy_cursor_missing"],
                 )
@@ -296,6 +306,66 @@ class MigrationWorker:
                 == phase
             )
 
+    def _verify_references(self, mid: int, reader: SearchReader) -> bool:
+        while True:
+            with Session(self.engine) as session:
+                item = session.scalar(
+                    select(Match)
+                    .filter(
+                        Match.migration_id == mid, Match.pending_spotify_id.is_not(None)
+                    )
+                    .order_by(Match.id)
+                    .limit(1)
+                )
+                if item is None:
+                    return True
+                reference = item.pending_spotify_id
+                version = item.decision_version
+                source = source_track(session.get_one(Track, item.track_id))
+            if not self._begin_track(mid, item.track_id):
+                return False
+            try:
+                with meter_spotify(self.engine, mid, manual=True):
+                    candidate = read_reference(
+                        reader,
+                        reference,
+                        source,
+                        self.settings.match_thresholds,
+                        self.settings.match_max_search_attempts,
+                    )
+            except (ApiError, spotify.SpotifyError) as exc:
+                if exc.code not in {
+                    "spotify_not_found",
+                    "spotify_track_unavailable",
+                    "spotify_bad_request",
+                }:
+                    raise
+                candidate = None
+            with self.write() as session:
+                match = session.get(Match, item.id)
+                job = session.get_one(Migration, mid)
+                if job.status == "CANCELLED":
+                    return False
+                if (
+                    match is None
+                    or match.decision_version != version
+                    or match.pending_spotify_id != reference
+                ):
+                    continue
+                if candidate is None:
+                    update_decision(match, "reset")
+                    match.reasons = ["reference_unavailable"]
+                else:
+                    match.candidates = with_selected(match.candidates, candidate)
+                    update_decision(match, "select", candidate)
+                    match_cache.remember(
+                        session,
+                        match,
+                        session.get_one(Track, match.track_id),
+                        self.settings.match_thresholds,
+                    )
+                job.rate_limit_retried = False
+
     def _begin_track(self, migration_id: int, track_id: int) -> bool:
         if self._stop.is_set():
             return False
@@ -376,9 +446,12 @@ class MigrationWorker:
                     self._advance(migration_id, "FETCHING", "MATCHING")
             else:
                 with self.open_reader(migration.target_connection_id) as reader:
+                    guarded = InterruptibleReader(reader, can_run)
+                    if not self._verify_references(migration_id, guarded):
+                        return
                     finished = run_matching(
                         self.engine,
-                        InterruptibleReader(reader, can_run),
+                        guarded,
                         migration_id,
                         max_attempts=self.settings.match_max_search_attempts,
                         thresholds=self.settings.match_thresholds,
@@ -451,6 +524,26 @@ class MigrationWorker:
         with self.write() as session:
             migration = session.get_one(Migration, migration_id)
             if migration.status == old and not self._stop.is_set():
+                if new == "AWAITING_REVIEW":
+                    # A pause and immediate resume may have queued a link while a page was in flight.
+                    if session.scalar(
+                        select(Match.id).where(
+                            Match.migration_id == migration_id,
+                            Match.pending_spotify_id.is_not(None),
+                        )
+                    ):
+                        return
+                    session.execute(
+                        delete(SearchQueue).where(
+                            SearchQueue.migration_id == migration_id,
+                            SearchQueue.track_id.in_(
+                                select(Match.track_id).where(
+                                    Match.migration_id == migration_id,
+                                    Match.status != "ERROR",
+                                )
+                            ),
+                        )
+                    )
                 migration.status = new
                 if new in RUNNING:
                     migration.phase = new

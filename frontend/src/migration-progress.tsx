@@ -191,7 +191,9 @@ export function ProgressScreen({
       )}
       {progress && (
         <>
-          {progress.status === "AWAITING_REVIEW" && (
+          {(progress.status === "AWAITING_REVIEW" ||
+            (progress.phase === "MATCHING" &&
+              ["PAUSED", "WAITING_QUOTA"].includes(progress.status))) && (
             <div className="progress-actions">
               <Button asChild>
                 <a href={reviewHref(id)}>Проверить совпадения</a>

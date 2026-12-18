@@ -38,6 +38,7 @@ from app.services.playlist_creation import (
     queue_playlist_creation,
 )
 from app.services.playlist_filling import playlist_items_for, queue_playlist_filling
+from app.services.review import local_review
 from app.services.spotify_usage import meter_spotify
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
@@ -530,6 +531,7 @@ REVIEW_STATUSES = (
     MatchStatus.NOT_FOUND,
     MatchStatus.UNAVAILABLE,
     MatchStatus.ERROR,
+    "PENDING",
 )
 TrackFilter = MatchStatus | Literal["all", "attention", "SKIPPED", "PENDING"]
 TrackOrder = Literal["source", "score_asc", "score_desc"]
@@ -638,5 +640,9 @@ def get_positions(
             "limit": limit,
             "total": total,
             "migration_status": migration.status,
+            "local_review": local_review(migration),
+            "resume_at": datetime.fromtimestamp(migration.resume_at, UTC)
+            if migration.resume_at
+            else None,
             "items": items,
         }

@@ -43,6 +43,8 @@ export interface Candidate extends TrackMetadata {
 }
 
 export interface Match {
+  version?: number;
+  pending_spotify_id?: string | null;
   id: number;
   status: string;
   target_track_id: string | null;
@@ -63,6 +65,8 @@ export interface MatchPage {
   limit: number;
   total: number;
   migration_status: string;
+  local_review?: boolean;
+  resume_at?: string | null;
   items: { track: SourceTrack; match: Match | null }[];
 }
 
@@ -99,9 +103,9 @@ export interface ImportPreview {
 }
 
 type Decision =
-  | { action: "skip" }
+  | { action: "skip" | "reset" }
   | { action: "select"; candidate_id: string }
-  | { action: "select"; spotify_track: string };
+  | { action: "select"; spotify_track: string; local_only?: boolean };
 
 export const reviewApi = {
   tracks: (id: number, query: MatchQuery, signal?: AbortSignal) =>
@@ -113,19 +117,28 @@ export const reviewApi = {
     request<MatchDetail>(`/api/matches/${id}/cache`, { method: "DELETE" }),
   match: (id: number, signal: AbortSignal) =>
     request<MatchDetail>(`/api/matches/${id}`, { signal }),
-  decide: (id: number, decision: Decision) =>
+  decide: (id: number, decision: Decision & { version?: number }) =>
     request<MatchDetail>(`/api/matches/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(decision),
     }),
-  search: (id: number, query: string) =>
-    post<MatchDetail>(`/api/matches/${id}/search`, query ? { query } : {}),
-  bulk: (id: number, action: "search" | "skip", matchIds: number[]) =>
+  search: (id: number, query: string, version?: number) =>
+    post<MatchDetail>(`/api/matches/${id}/search`, {
+      query: query || undefined,
+      version,
+    }),
+  bulk: (
+    id: number,
+    action: "search" | "skip",
+    matchIds: number[],
+    versions?: Record<number, number>,
+  ) =>
     post<{ updated_match_ids: number[] }>(
       `/api/migrations/${id}/matches/${action}`,
       {
         match_ids: matchIds,
+        versions,
       },
     ),
   preview: (id: number, signal: AbortSignal) =>

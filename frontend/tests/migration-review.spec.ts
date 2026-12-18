@@ -84,7 +84,7 @@ const resolved: MatchDetail = {
 const reviewUrl = "/#migration/9/review";
 const tokens = { stale: "a".repeat(64), fresh: "b".repeat(64) };
 
-async function mockReview(page: Page, padded = false) {
+async function mockReview(page: Page, padded = false, offline = false) {
   const rows = new Map<number, MatchDetail>(
     [first, second, resolved].map((row) => [row.id, structuredClone(row)]),
   );
@@ -103,7 +103,8 @@ async function mockReview(page: Page, padded = false) {
       });
     }
   }
-  let phase = "AWAITING_REVIEW";
+  let phase = offline ? "WAITING_QUOTA" : "AWAITING_REVIEW";
+  if (offline) for (const row of rows.values()) row.version = 0;
   let stale = true;
   let partialSearch = false;
   const calls: {
@@ -220,6 +221,8 @@ async function mockReview(page: Page, padded = false) {
       return route.fulfill({
         json: {
           migration_status: phase,
+          local_review: offline,
+          resume_at: offline ? "2027-01-01T10:00:00Z" : null,
           limit,
           offset,
           total: filtered.length,
@@ -241,6 +244,23 @@ async function mockReview(page: Page, padded = false) {
           candidate_id?: string;
           spotify_track?: string;
         };
+        if (offline) {
+          if ((body as { version: number }).version !== match.version)
+            return route.fulfill({
+              status: 409,
+              json: { error: { code: "match_version_conflict" } },
+            });
+          match.version = (match.version ?? 0) + 1;
+          match.manually_selected = decision.action !== "reset";
+          match.pending_spotify_id = null;
+          if (decision.action === "reset" || decision.spotify_track) {
+            match.status = "REVIEW_REQUIRED";
+            match.target_track_id = null;
+            match.manually_selected = false;
+            if (decision.spotify_track) match.pending_spotify_id = linked;
+            return route.fulfill({ json: match });
+          }
+        }
         if (decision.action === "skip") {
           match.status = "SKIPPED";
           match.target_track_id = null;
@@ -486,4 +506,80 @@ test("shows blockers and destination counts, and requires a new explicit confirm
   await expect(
     page.getByRole("heading", { name: "Миграция №9" }),
   ).toBeVisible();
+});
+
+test("local review defers without writes, queues a URI, undoes and skips without Spotify", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page, false, true);
+  const remote: string[] = [];
+  page.on("request", (req) => {
+    if (/scdn\.co|spotify\.com|avatars\.yandex/.test(req.url()))
+      remote.push(req.url());
+  });
+  await page.goto("/#migration/9");
+  await page.getByRole("link", { name: "Проверить совпадения" }).click();
+  await expect(page.getByText(/Повтор возможен с/)).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Предпросмотр импорта" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Поисковый запрос")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Отложить" }).click();
+  await expect(dialog.getByText("Трек без совпадения")).toBeVisible();
+  expect(calls.some((c) => c.method === "PATCH")).toBeFalsy();
+  await dialog
+    .getByLabel("Ссылка или URI Spotify")
+    .fill("spotify:track:" + linked);
+  await dialog.getByRole("button", { name: "Сохранить ссылку" }).click();
+  await expect(dialog.getByText(/Ожидает проверки ·/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Отменить решение" }).click();
+  await expect(dialog.getByText(/Решение отменено/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Пропустить трек" }).click();
+  await expect(dialog.getByText("Трек пропущен.")).toBeVisible();
+  expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+    {
+      action: "select",
+      spotify_track: "spotify:track:" + linked,
+      local_only: true,
+      version: 0,
+    },
+    { action: "reset", version: 1 },
+    { action: "skip", version: 2 },
+  ]);
+  expect(remote).toEqual([]);
+  expect(calls.some((c) => c.path.endsWith("/search"))).toBeFalsy();
+});
+
+test("stale local decision requires reloading the saved choice", async ({
+  page,
+}) => {
+  await mockReview(page, false, true);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Первый альбом")).toBeVisible();
+  // Another tab saves the same match through the shared mock API.
+  const status = await page.evaluate(
+    async () =>
+      (
+        await fetch("/api/matches/101", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "skip", version: 0 }),
+        })
+      ).status,
+  );
+  expect(status).toBe(200);
+  await dialog
+    .getByRole("button", { name: "Выбрать", exact: true })
+    .first()
+    .click();
+  await expect(dialog.getByText(/Решение уже изменилось/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Загрузить ещё раз" }).click();
+  await expect(dialog.getByText("Пропущено", { exact: true })).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Отменить решение" }),
+  ).toBeEnabled();
 });

@@ -13,6 +13,9 @@ export const matchLabels: Record<string, string> = {
 };
 
 export const reviewReasons: Record<string, string> = {
+  reference_pending: "Ссылка ожидает проверки в Spotify",
+  reference_unavailable:
+    "Spotify не подтвердил трек по ссылке. Выбери другой вариант.",
   cache_manual: "Ручной выбор из предыдущей миграции",
   cache_auto: "Автоматическое совпадение из кеша",
   cache_conflict: "В истории есть разные варианты. Выбери подходящий.",
@@ -132,11 +135,17 @@ function durationLabel(milliseconds: number | null | undefined) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-export function TrackDetails({ track }: { track: SourceTrack | Candidate }) {
+export function TrackDetails({
+  track,
+  offline,
+}: {
+  track: SourceTrack | Candidate;
+  offline?: boolean;
+}) {
   const source = "title" in track;
   const title = source ? track.title : track.name;
   const href = source ? sourceHref(track) : spotifyHref(track);
-  const cover = safeHttps(track.cover_url);
+  const cover = !offline && safeHttps(track.cover_url);
   const isrc = source ? track.isrc : track.external_ids_isrc;
   const versions = source
     ? [track.version, track.explicit === true && "Explicit"]

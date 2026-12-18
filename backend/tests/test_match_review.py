@@ -485,3 +485,188 @@ def test_review_advances_by_track_id_after_current_result_leaves_attention(
     assert listed_ids(next_page.json()) == [2]
     assert listed_ids(api.get(url, params={"after_track_id": 3}).json()) == []
     upstream.assert_not_called()
+
+
+def pause_matching(api, status="PAUSED", deadline=None):
+    with api.app.state.migration_worker.write() as session:
+        job = session.get_one(Migration, 1)
+        job.status = status
+        job.resume_at = deadline
+        job.phase = "MATCHING"
+
+
+def test_quota_local_decisions_timer_conflict_and_atomic_bulk(api, upstream):
+    pause_matching(api, "WAITING_QUOTA", time() + 3600)
+    url = "/api/migrations/1"
+    before = api.get(url + "/progress").json()
+    listing = api.get(url + "/tracks").json()
+    assert listing["local_review"] and listing["resume_at"] == before["resume_at"]
+    first, second = [api.get("/api/matches/1").json() for _ in range(2)]
+    selected = api.patch(
+        "/api/matches/1",
+        json={
+            "action": "select",
+            "spotify_track": f"spotify:track:{ALTERNATIVE}",
+            "version": first["version"],
+        },
+    ).json()
+    assert selected["target_track_id"] == ALTERNATIVE and selected["version"] == 1
+    conflict = api.patch(
+        "/api/matches/1", json={"action": "skip", "version": second["version"]}
+    )
+    assert (
+        conflict.status_code == 409
+        and conflict.json()["error"]["code"] == "match_version_conflict"
+    )
+    body = {"match_ids": [2, 1], "versions": {"1": 0, "2": 0}}
+    assert api.post(url + "/matches/skip", json=body).status_code == 409
+    assert api.get("/api/matches/2").json()["version"] == 0
+    body["versions"]["1"] = 1
+    assert api.post(url + "/matches/search", json=body).status_code == 409
+    assert api.post("/api/matches/1/search").status_code == 409
+    assert api.post(url + "/matches/skip", json=body).status_code == 200
+    reset = api.patch("/api/matches/1", json={"action": "reset", "version": 2}).json()
+    assert reset["status"] == "REVIEW_REQUIRED" and reset["version"] == 3
+    assert listed_ids(api.get(url + "/tracks?after_track_id=1").json()) == [3]
+    assert api.get(url + "/preview").status_code == 409
+    after = api.get(url + "/progress").json()
+    assert (
+        after["status"] == "WAITING_QUOTA" and before["resume_at"] == after["resume_at"]
+    )
+    upstream.assert_not_called()
+
+
+def test_reference_and_decisions_survive_restart_and_quota(
+    api, upstream, wait_for_migration
+):
+    pause_matching(api)
+    path = "/api/matches/2"
+    url = "/api/migrations/1/resume"
+    payload = {
+        "action": "select",
+        "version": 0,
+        "spotify_track": f"https://open.spotify.com/track/{LINKED_TRACK}?si=test",
+        "local_only": True,
+    }
+    assert (
+        api.patch(
+            path, json={**payload, "spotify_track": "spotify:album:" + LINKED_TRACK}
+        ).status_code
+        == 400
+    )
+    pending = api.patch(path, json=payload).json()
+    assert (
+        pending["target_track_id"] is None
+        and pending["pending_spotify_id"] == LINKED_TRACK
+    )
+    assert pending["status"] == "REVIEW_REQUIRED" and not pending["manually_selected"]
+    assert (
+        api.patch(
+            "/api/matches/1",
+            json={"action": "select", "candidate_id": ALTERNATIVE, "version": 0},
+        ).status_code
+        == 200
+    )
+    assert (
+        api.patch("/api/matches/3", json={"action": "skip", "version": 0}).status_code
+        == 200
+    )
+    api.app.state.migration_worker.close()
+    with TestClient(create_app()) as restarted:
+        assert restarted.get(path).json() == pending
+        assert restarted.get("/api/migrations/1").json()["remaining"] == 1
+        upstream.assert_not_called()
+        upstream.side_effect = [
+            httpx.Response(429, json={"error": {"reason": "QUOTA_EXCEEDED"}}),
+            httpx.Response(200, json=spotify_track()),
+        ]
+        assert restarted.post(url).status_code == 202
+        wait_for_migration(restarted, 1, "WAITING_QUOTA")
+        assert restarted.get(path).json() == pending
+        assert restarted.post(url).status_code == 202
+        wait_for_migration(restarted, 1, "AWAITING_REVIEW")
+        checked = restarted.get(path).json()
+        assert (
+            checked["target_track_id"] == LINKED_TRACK and checked["manually_selected"]
+        )
+        assert checked["pending_spotify_id"] is None and checked["version"] == 2
+        assert restarted.get("/api/matches/1").json()["target_track_id"] == ALTERNATIVE
+        assert restarted.get("/api/matches/3").json()["status"] == "SKIPPED"
+        assert restarted.patch(path, json={**payload, "version": 2}).status_code == 409
+        assert [c.args[0].url.path for c in upstream.call_args_list] == [
+            "/v1/tracks/" + LINKED_TRACK
+        ] * 2
+
+
+def test_invalid_pending_reference_goes_back_to_review(
+    api, upstream, wait_for_migration
+):
+    pause_matching(api)
+    path = "/api/matches/2"
+    api.patch(
+        path,
+        json={
+            "action": "select",
+            "spotify_track": "spotify:track:" + LINKED_TRACK,
+            "version": 0,
+        },
+    )
+    upstream.side_effect = [httpx.Response(404)]
+    api.post("/api/migrations/1/resume")
+    wait_for_migration(api, 1, "AWAITING_REVIEW")
+    detail = api.get(path).json()
+    assert (
+        detail["reasons"] == ["reference_unavailable"]
+        and detail["target_track_id"] is None
+    )
+    assert detail["pending_spotify_id"] is None
+    upstream.assert_called_once()
+
+
+def test_pause_during_pending_link_never_overwrites_skip(
+    api, upstream, wait_for_migration
+):
+    pause_matching(api)
+    path = "/api/matches/2"
+    url = "/api/migrations/1"
+    api.patch(
+        path,
+        json={
+            "action": "select",
+            "spotify_track": "spotify:track:" + LINKED_TRACK,
+            "version": 0,
+        },
+    )
+    started, release = Event(), Event()
+
+    def respond(request):
+        started.set()
+        assert release.wait(5)
+        return httpx.Response(200, json=spotify_track())
+
+    upstream.side_effect = respond
+    api.post(url + "/resume")
+    try:
+        assert started.wait(3)
+        api.post(url + "/pause")
+        assert api.patch(path, json={"action": "skip", "version": 1}).status_code == 200
+    finally:
+        release.set()
+    api.app.state.migration_worker.wait_for_migrations({1})
+    api.post(url + "/resume")
+    wait_for_migration(api, 1, "AWAITING_REVIEW")
+    assert api.get(path).json()["status"] == "SKIPPED"
+    upstream.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["FETCHING", "IMPORTING"])
+def test_pause_outside_matching_stays_read_only(api, upstream, phase):
+    pause_matching(api)
+    with api.app.state.migration_worker.write() as session:
+        session.get_one(Migration, 1).phase = phase
+    assert not api.get("/api/migrations/1/tracks").json()["local_review"]
+    assert (
+        api.patch("/api/matches/1", json={"action": "skip", "version": 0}).status_code
+        == 409
+    )
+    upstream.assert_not_called()
