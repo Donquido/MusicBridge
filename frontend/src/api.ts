@@ -146,6 +146,13 @@ const errors: Record<string, string> = {
   spotify_unavailable: "Spotify сейчас недоступен.",
   spotify_playlist_creation_unknown:
     "Spotify не подтвердил создание плейлиста. Требуется ручное разрешение.",
+  playlist_order_changed:
+    "Порядок уже изменился. Обнови список перед следующей правкой.",
+  playlist_order_unapplied:
+    "Сначала подтверди перестановку в Spotify или отмени черновик в окне порядка.",
+  playlist_order_pending: "Сначала проверь результат предыдущей перестановки.",
+  playlist_order_unavailable:
+    "Spotify не разрешил перестановку. Черновик сохранён для просмотра.",
   spotify_playlist_content_conflict:
     "Содержимое плейлиста изменилось. Импорт приостановлен.",
   yandex_incomplete_collection: "Яндекс Музыка вернула неполную коллекцию.",

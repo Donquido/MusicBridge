@@ -96,6 +96,7 @@ export function MigrationReview({
   const offline = Boolean(page?.local_review);
   const online = page?.migration_status === "AWAITING_REVIEW";
   const editable = online || offline;
+  const completed = page?.migration_status === "COMPLETED";
   const waitMessage = offline
     ? (page?.migration_status === "PAUSED"
         ? "Поиск на паузе."
@@ -178,7 +179,7 @@ export function MigrationReview({
       </a>
       <div className="review-page-heading">
         <h1>Проверка совпадений</h1>
-        {editable && page?.order_playlists?.length ? (
+        {(editable || completed) && page?.order_playlists?.length ? (
           <Button
             variant="outline"
             disabled={locked}
@@ -518,7 +519,7 @@ export function MigrationReview({
           initial={order}
           playlists={page.order_playlists}
           copy={copy ?? page.copy_likes_to_playlist ?? false}
-          setCopy={page.staged_started ? undefined : setCopy}
+          setCopy={page.staged_started || completed ? undefined : setCopy}
           editable={editable}
           waitMessage={waitMessage}
           onChanged={reload}

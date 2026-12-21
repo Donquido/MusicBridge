@@ -117,6 +117,8 @@ class MigrationWorker:
             columns = schema.get_columns("migrations")
             import_columns = schema.get_columns("import_items")
             playlist_columns = schema.get_columns("playlists")
+            if "order_draft" not in {c["name"] for c in playlist_columns}:
+                return
         except NoSuchTableError:
             return
         if not {"phase", "confirmed_import"} <= {column["name"] for column in columns}:

@@ -31,6 +31,7 @@ class PlaylistTarget:
     id: int
     spotify_id: str
     revision: int = 0
+    desired: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,12 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
         ):
             raise ApiError(409, "playlist_destination_not_confirmed")
 
+        if row.order_draft:
+            # The confirmed sequence becomes the baseline for later edits.
+            row.order_draft = {
+                "positions": row.order_draft["positions"],
+                "version": row.order_draft["version"],
+            }
         destination = destinations[row.id]
         prefix = destination.previous_positions
         planned = _planned_items(
@@ -124,7 +131,14 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
             if target_id != destination.target_id or not row.fill_snapshot_id:
                 raise ApiError(409, "playlist_destination_not_confirmed")
             _prepare_insertions(session, plan, destination, planned)
-            targets.append(PlaylistTarget(row.id, target_id, plan.revision))
+            targets.append(
+                PlaylistTarget(
+                    row.id,
+                    target_id,
+                    plan.revision,
+                    tuple(destination.desired_positions),
+                )
+            )
             continue
         stored = list(
             session.execute(
@@ -427,12 +441,14 @@ def _prepare_insertions(
     stored = {r.source_position for r in rows}
     present = [r for r in rows if r.status in FINISHED_BATCH]
     confirmed = [r.source_position for r in present]
+    confirmed_set = set(confirmed)
     if (
-        desired != sorted(expected)
+        set(desired) != set(expected)
+        or len(set(desired)) != len(desired)
         or len(desired) != len(planned)
         or stored not in (set(previous), set(desired))
         or not set(previous).issubset(confirmed)
-        or confirmed != sorted(confirmed)
+        or confirmed != [i for i in desired if i in confirmed_set]
         or any(r.target_position != index for index, r in enumerate(present))
         or any(
             expected.get(r.source_position) != (r.match_id, r.track_uri) for r in rows
@@ -523,6 +539,8 @@ def _insert_missing(
             .where(*playlist_items_for(migration_id, target.spotify_id))
             .order_by(ImportItem.source_position)
         ).all()
+    rank = {i: n for n, i in enumerate(target.desired)}
+    rows = sorted(rows, key=lambda r: rank[r.source_position])
     uris = {r.source_position: r.track_uri for r in rows}
     present = [r.source_position for r in rows if r.status in FINISHED_BATCH]
     # Walk desired order once. Each run of holes ends at a confirmed occurrence.
@@ -561,7 +579,9 @@ def _insert_missing(
                 not batch
                 or state["before"] != present
                 or state["after"]
-                != sorted(present + [r.source_position for r in batch])
+                != sorted(
+                    present + [r.source_position for r in batch], key=rank.__getitem__
+                )
             ):
                 raise ApiError(409, "playlist_journal_conflict")
             if observed == [uris[i] for i in state["after"]]:
@@ -616,7 +636,7 @@ def _insert_missing(
                 ).replace(tzinfo=None)
             return can_run()
         indices = [r.source_position for r in batch]
-        position = sum(i < indices[0] for i in present)
+        position = sum(rank[i] < rank[indices[0]] for i in present)
         state = {
             "status": "IN_FLIGHT",
             "before": present,

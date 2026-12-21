@@ -1,4 +1,10 @@
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  ArrowUp,
+  ArrowDown,
+  GripVertical,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Notice } from "./accounts";
 import { asMessage, errorMessage } from "./api";
@@ -8,6 +14,7 @@ import { MatchReviewDialog } from "./match-review-dialog";
 import {
   reviewApi,
   type OrderPage,
+  type OrderAction,
   type OrderPlaylist,
   type OrderView,
   type OrderFilter,
@@ -69,6 +76,40 @@ export function TrackOrderDialog({
   const list = useRef<HTMLDivElement>(null);
   const unordered = playlist?.likes && !copy;
   const compact = view === "spotify";
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const draft = data?.draft;
+  const draggable =
+    !!draft && !compact && filter === "all" && !saving && !draft.pending;
+  const drag = useRef<number | null>(null);
+  const moved = useRef<number | null>(null);
+  async function change(action: OrderAction, source?: number, to?: number) {
+    if (!draft || saving) return;
+    setSaving(true);
+    setSaveError("");
+    try {
+      await reviewApi.changeOrder(
+        id,
+        playlistId,
+        action,
+        draft,
+        copy,
+        source,
+        to,
+      );
+      if (action === "move" && to !== undefined) {
+        setOffset(Math.floor(to / size) * size);
+        setFocus(to);
+        moved.current = source ?? null;
+      }
+    } catch (error) {
+      setSaveError(asMessage(error));
+    } finally {
+      setData(undefined);
+      setSaving(false);
+      setAttempt((n) => n + 1);
+    }
+  }
   useEffect(() => {
     const controller = new AbortController();
     setFailure("");
@@ -109,6 +150,12 @@ export function TrackOrderDialog({
     if (!data || !list.current) return;
     const hit = list.current.querySelector<HTMLElement>("[data-jump]");
     list.current.scrollTop = hit ? hit.offsetTop - 48 : 0;
+    if (moved.current !== null) {
+      hit
+        ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+        ?.focus({ preventScroll: true });
+      moved.current = null;
+    }
   }, [data, focus]);
 
   function move(to = 0) {
@@ -117,20 +164,26 @@ export function TrackOrderDialog({
     setJump("");
   }
   function reset() {
+    setSaveError("");
     move();
     setFilter("all");
     setView("compare");
   }
   const maximum = compact ? data?.destination_total : data?.source_total;
-  const jumpLabel = compact ? "Номер в Spotify" : "Исходный номер";
+  const jumpLabel = compact
+    ? "Номер в Spotify"
+    : draft
+      ? "Номер в черновике"
+      : "Исходный номер";
   return (
     <>
-      <Dialog title="Порядок треков" busy={false} onClose={onClose}>
+      <Dialog title="Порядок треков" busy={saving} onClose={onClose}>
         <div className="review-filters order-filters">
           <div>
             <label htmlFor="order-playlist">Плейлист</label>
             <select
               id="order-playlist"
+              disabled={saving}
               value={playlistId}
               onChange={(event) => {
                 setPlaylistId(Number(event.target.value));
@@ -233,6 +286,7 @@ export function TrackOrderDialog({
             Как будет в Spotify
           </Button>
         </div>
+        {saveError && <Notice message={saveError} />}
         {failure ? (
           <>
             <Notice message={failure} />
@@ -252,6 +306,70 @@ export function TrackOrderDialog({
               {data.ordered && <> · В плейлисте · {data.destination_total}</>} ·
               Пропуски · {data.source_total - data.destination_total}
             </p>
+            {draft && (
+              <section className="order-tools" aria-label="Черновик порядка">
+                <div className="review-bulk">
+                  <strong>Черновик</strong>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!draft.undo || saving || draft.pending}
+                    onClick={() => void change("undo")}
+                  >
+                    Отменить шаг
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!draft.changed || saving || draft.pending}
+                    onClick={() => void change("discard")}
+                  >
+                    Отменить черновик
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={saving || draft.pending}
+                    onClick={() => void change("reset")}
+                  >
+                    Восстановить порядок Яндекса
+                  </Button>
+                </div>
+                <p className="small muted">
+                  {compact || filter !== "all"
+                    ? "Для перемещения выбери «Сравнение» и покажи все позиции."
+                    : "Перетащи строку или укажи место с учётом пропусков. Черновик сохраняется локально."}
+                </p>
+                {draft.move && (
+                  <div className="order-affected small">
+                    <p>
+                      Позиций с изменениями в Spotify — {draft.differences}.
+                      Следующий шаг — переместить{" "}
+                      {draft.move.length === 1
+                        ? "трек №" + (draft.move.start + 1)
+                        : "позиции " +
+                          (draft.move.start + 1) +
+                          "–" +
+                          (draft.move.start + draft.move.length)}{" "}
+                      на место №{draft.move.before + 1}.
+                    </p>
+                    {draft.can_apply ? (
+                      <Button
+                        disabled={saving}
+                        size="sm"
+                        onClick={() => void change("apply")}
+                      >
+                        {draft.pending
+                          ? "Проверить и продолжить перестановку"
+                          : "Подтвердить перестановку в Spotify"}
+                      </Button>
+                    ) : (
+                      <p>Доступен только предпросмотр.</p>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
             {data.affected?.length ? (
               <div role="status" className="order-affected small">
                 Одно решение действует на все вхождения.{" "}
@@ -285,6 +403,7 @@ export function TrackOrderDialog({
                     <tr>
                       {!compact && (
                         <>
+                          {draft && <th>Черновик</th>}
                           <th>№</th>
                           <th>Яндекс Музыка</th>
                         </>
@@ -306,10 +425,39 @@ export function TrackOrderDialog({
                       const label = selected?.name ?? match?.target_track_id;
                       const number = compact
                         ? row.target_position
-                        : row.position;
+                        : (row.draft_position ?? row.position);
                       return (
                         <tr
                           key={row.position}
+                          draggable={draggable}
+                          onDragStart={(event) => {
+                            drag.current = row.position;
+                            event.dataTransfer.setData(
+                              "text/plain",
+                              String(row.position),
+                            );
+                          }}
+                          onDragEnd={() => {
+                            drag.current = null;
+                          }}
+                          onDragOver={(event) => {
+                            if (draggable && drag.current !== null)
+                              event.preventDefault();
+                          }}
+                          onDrop={(event) => {
+                            event.preventDefault();
+                            if (
+                              draggable &&
+                              drag.current !== null &&
+                              drag.current !== row.position
+                            )
+                              void change(
+                                "move",
+                                drag.current,
+                                row.draft_position,
+                              );
+                            drag.current = null;
+                          }}
                           data-jump={number === focus ? true : undefined}
                           className={
                             row.track?.id === changed && changed !== undefined
@@ -319,6 +467,82 @@ export function TrackOrderDialog({
                         >
                           {!compact && (
                             <>
+                              {draft && (
+                                <td data-label="Черновик">
+                                  {draggable &&
+                                  row.draft_position !== undefined ? (
+                                    <form
+                                      className="order-move"
+                                      onSubmit={(event) => {
+                                        event.preventDefault();
+                                        const to =
+                                          Number(
+                                            new FormData(
+                                              event.currentTarget,
+                                            ).get("number"),
+                                          ) - 1;
+                                        if (to !== row.draft_position)
+                                          void change("move", row.position, to);
+                                      }}
+                                    >
+                                      <GripVertical aria-hidden size={15} />
+                                      <Button
+                                        type="button"
+                                        size="icon-sm"
+                                        variant="outline"
+                                        aria-label={`Выше, позиция ${row.position + 1}`}
+                                        disabled={!row.draft_position}
+                                        onClick={() =>
+                                          void change(
+                                            "move",
+                                            row.position,
+                                            row.draft_position! - 1,
+                                          )
+                                        }
+                                      >
+                                        <ArrowUp />
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="icon-sm"
+                                        variant="outline"
+                                        aria-label={`Ниже, позиция ${row.position + 1}`}
+                                        disabled={
+                                          row.draft_position ===
+                                          data.source_total - 1
+                                        }
+                                        onClick={() =>
+                                          void change(
+                                            "move",
+                                            row.position,
+                                            row.draft_position! + 1,
+                                          )
+                                        }
+                                      >
+                                        <ArrowDown />
+                                      </Button>
+                                      <input
+                                        aria-label={`Новое место позиции ${row.position + 1}`}
+                                        name="number"
+                                        type="number"
+                                        min={1}
+                                        max={data.source_total}
+                                        defaultValue={row.draft_position + 1}
+                                        required
+                                      />
+                                      <Button
+                                        type="submit"
+                                        variant="outline"
+                                        size="sm"
+                                      >
+                                        На место
+                                      </Button>
+                                    </form>
+                                  ) : (
+                                    (row.draft_position ?? row.position) + 1
+                                  )}
+                                </td>
+                              )}
                               <td data-label="Яндекс Музыка">
                                 {row.position + 1}
                               </td>
@@ -334,6 +558,11 @@ export function TrackOrderDialog({
                           )}
                           {data.ordered && (
                             <td data-label="Spotify">
+                              {row.recorded_position != null &&
+                                row.recorded_position !==
+                                  row.target_position && (
+                                  <>Было {row.recorded_position + 1} → </>
+                                )}
                               {row.target_position === null
                                 ? "—"
                                 : row.target_position + 1}

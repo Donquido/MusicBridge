@@ -10,6 +10,7 @@ from app.services.import_plan import (
     ImportPlan,
     PlannedCollection,
     build_import_plan,
+    ordered_positions,
     preview_token,
     summarize_import,
 )
@@ -96,11 +97,24 @@ def draft(session: Session, job: Migration, copy: bool) -> tuple[ImportPlan, boo
                 prefix = previous.get(playlist.target_playlist_id, [])
                 dest.previous_positions = prefix
                 existing = set(prefix)
-                dest.source_positions = [i for i in ready if i not in existing]
+                order = ordered_positions(
+                    playlist, [p.source_position for p in collection.positions]
+                )
+                dest.source_positions = [
+                    i for i in order if i in ready and i not in existing
+                ]
+                if [i for i in order if i in existing] != prefix or (
+                    playlist.order_draft or {}
+                ).get("pending"):
+                    raise ApiError(409, "playlist_order_unapplied")
                 if prefix:
                     dest.target_id = playlist.target_playlist_id
-                    dest.desired_positions = sorted(prefix + dest.source_positions)
-                    plan.backfill += sum(i < prefix[-1] for i in dest.source_positions)
+                    dest.desired_positions = [
+                        i for i in order if i in existing or i in ready
+                    ]
+                    plan.backfill += (
+                        dest.desired_positions.index(prefix[-1]) + 1 - len(prefix)
+                    )
         collection.destinations = [
             d for d in collection.destinations if d.source_positions
         ]

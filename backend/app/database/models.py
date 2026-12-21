@@ -139,6 +139,9 @@ class Playlist(Base):
     creation_attempted_at: Mapped[datetime | None]
     creation_error: Mapped[str | None]
     fill_snapshot_id: Mapped[str | None]
+    order_draft: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True), deferred=True
+    )
     filled_at: Mapped[datetime | None]
     name: Mapped[str]
     description: Mapped[str | None]

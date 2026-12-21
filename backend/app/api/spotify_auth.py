@@ -405,6 +405,26 @@ class SpotifySession:
                 502, "spotify_invalid_response", upstream_status=response.status_code
             ) from None
 
+    def reorder_playlist(
+        self, playlist_id: str, start: int, length: int, before: int, snapshot: str
+    ) -> str:
+        response = self._write(
+            "PUT",
+            f"/playlists/{playlist_id}/items",
+            json={
+                "range_start": start,
+                "range_length": length,
+                "insert_before": before,
+                "snapshot_id": snapshot,
+            },
+        )
+        if response.status_code != 200:
+            raise WriteOutcomeUnknown(502, upstream_status=response.status_code)
+        try:
+            return PlaylistSnapshot.model_validate_json(response.content).snapshot_id
+        except ValidationError:
+            raise WriteOutcomeUnknown(502) from None
+
     def add_playlist_items(
         self, playlist_id: str, uris: list[str], position: int
     ) -> str:

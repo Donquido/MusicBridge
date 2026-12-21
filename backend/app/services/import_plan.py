@@ -50,6 +50,7 @@ class Destination(BaseModel):
 
 
 class PlannedCollection(BaseModel):
+    order_version: int = Field(default=0, exclude_if=lambda v: not v)
     playlist_id: int
     source_playlist_id: str | None
     name: str
@@ -162,6 +163,14 @@ def _positions(
         )
 
 
+def ordered_positions(playlist: Playlist, original: list[int]) -> list[int]:
+    draft = playlist.order_draft or {}
+    order = draft.get("positions", original)
+    if sorted(order) != original:
+        raise ApiError(409, "playlist_order_changed")
+    return order
+
+
 def _destinations(
     collection: PlannedCollection, playlist: Playlist, *, likes: bool, copy_likes: bool
 ) -> list[Destination]:
@@ -182,13 +191,18 @@ def _destinations(
             )
         )
     if not likes or copy_likes:
+        collection.order_version = (playlist.order_draft or {}).get("version", 0)
+        order = ordered_positions(
+            playlist, [p.source_position for p in collection.positions]
+        )
+        available = {p.source_position for p in ready}
         destinations.append(
             Destination(
                 kind="private_playlist",
                 name=playlist.name,
                 description=playlist.description,
                 public=False,
-                source_positions=[position.source_position for position in ready],
+                source_positions=[i for i in order if i in available],
             )
         )
     return destinations
@@ -276,7 +290,10 @@ def order_page(
         p.source_track_id for p in collection.positions if p.source_track_id is not None
     )
     visible = []
-    for pos in collection.positions:
+    original = [p.source_position for p in collection.positions]
+    order = ordered_positions(playlist, original) if ordered else original
+    ranks = {i: n for n, i in enumerate(order)}
+    for pos in sorted(collection.positions, key=lambda p: ranks[p.source_position]):
         included = pos.source_position in target
         if (view == "spotify" or display == "ready") and not included:
             continue
@@ -289,6 +306,7 @@ def order_page(
     for pos in visible[offset : offset + limit]:
         source = pos.source_position
         page[source] = {
+            "draft_position": ranks[source],
             "target_position": target.get(source) if ordered else None,
             "decision": "DUPLICATE_LIKE"
             if pos.decision == "READY" and source not in target

@@ -1281,3 +1281,28 @@ fieldset {
     margin-top: 8px;
   }
 }
+
+.order-tools .review-bulk {
+  flex-wrap: wrap;
+}
+.order-move {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: grab;
+}
+.order-move input {
+  width: 5em;
+  border: 1px solid var(--border);
+  padding: 5px;
+  border-radius: 6px;
+  background: var(--background);
+}
+.order-table tr[draggable="true"]:hover {
+  background: var(--soft);
+}
+@media (max-width: 740px) {
+  .order-move {
+    flex-wrap: wrap;
+  }
+}

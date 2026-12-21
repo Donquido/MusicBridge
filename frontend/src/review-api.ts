@@ -67,7 +67,19 @@ export interface OrderPlaylist {
 }
 export type OrderView = "compare" | "spotify";
 export type OrderFilter = "all" | "gaps" | "ready" | "repeats";
+export type OrderAction = "move" | "reset" | "undo" | "discard" | "apply";
 export interface OrderPage {
+  draft?: {
+    version: number;
+    changed: boolean;
+    undo: boolean;
+    pending: boolean;
+    differences: number;
+    target_id: string | null;
+    snapshot: string | null;
+    can_apply: boolean;
+    move: { start: number; length: number; before: number } | null;
+  };
   source_total: number;
   destination_total: number;
   total: number;
@@ -81,6 +93,8 @@ export interface OrderPage {
   }[];
   items: {
     position: number;
+    draft_position?: number;
+    recorded_position?: number | null;
     target_position: number | null;
     decision: string;
     error: string | null;
@@ -148,6 +162,25 @@ type Decision =
   | { action: "select"; spotify_track: string; local_only?: boolean };
 
 export const reviewApi = {
+  changeOrder: (
+    id: number,
+    playlist: number,
+    action: OrderAction,
+    draft: NonNullable<OrderPage["draft"]>,
+    copy: boolean,
+    source?: number,
+    to?: number,
+  ) =>
+    post<{ ok: boolean }>(`/api/migrations/${id}/playlists/${playlist}/order`, {
+      action,
+      version: draft.version,
+      copy_likes_to_playlist: copy,
+      source,
+      to,
+      ...(action === "apply"
+        ? { target_id: draft.target_id, snapshot: draft.snapshot }
+        : {}),
+    }),
   order: (
     id: number,
     params: {

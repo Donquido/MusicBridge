@@ -191,6 +191,13 @@ export function ProgressScreen({
       )}
       {progress && (
         <>
+          {progress.status === "COMPLETED" && (
+            <div className="progress-actions">
+              <Button asChild variant="outline">
+                <a href={reviewHref(id)}>Порядок треков</a>
+              </Button>
+            </div>
+          )}
           {(progress.status === "AWAITING_REVIEW" ||
             (progress.phase === "MATCHING" &&
               (["PAUSED", "WAITING_QUOTA"].includes(progress.status) ||

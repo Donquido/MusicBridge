@@ -750,3 +750,153 @@ test("confirms only the previewed portion during search quota wait", async ({
     { preview_token: tokens.fresh, staged: true },
   ]);
 });
+
+test("edits occurrence order by number, keyboard and drag without changing Spotify", async ({
+  page,
+}) => {
+  await mockReview(page);
+  let order = [0, 1, 2, 3],
+    previous: number[] | undefined,
+    version = 0;
+  await page.route("**/api/migrations/9/tracks?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has("order_view")) return route.fallback();
+    const items = order.map((position, draft_position) => ({
+      position,
+      draft_position,
+      target_position: draft_position,
+      decision: "READY",
+      occurrences: 1,
+      error: null,
+      track: resolved.track,
+      match: resolved,
+    }));
+    return route.fulfill({
+      json: {
+        source_total: 4,
+        total: 4,
+        ordered: true,
+        destination_total: 4,
+        liked_total: null,
+        items,
+        draft: { version, undo: !!previous, changed: !!version, move: null },
+      },
+    });
+  });
+  await page.route("**/api/migrations/9/playlists/2/order", async (route) => {
+    const change = route.request().postDataJSON();
+    expect(change.version).toBe(version++);
+    if (change.action === "move") {
+      previous = [...order];
+      order.splice(order.indexOf(change.source), 1);
+      order.splice(change.to, 0, change.source);
+    } else if (change.action === "undo") {
+      order = previous!;
+      previous = undefined;
+    } else {
+      expect(change.action).toBe("reset");
+      order = [0, 1, 2, 3];
+    }
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Порядок треков" }).click();
+  const dialog = page.getByRole("dialog", { name: "Порядок треков" });
+  const input = dialog.getByLabel("Новое место позиции 3");
+  await input.fill("1");
+  await input.press("Enter");
+  await expect(input).toHaveValue("1");
+  await dialog.getByRole("button", { name: "Ниже, позиция 3" }).press("Enter");
+  await expect(input).toHaveValue("2");
+  await dialog.getByRole("button", { name: "Отменить шаг" }).click();
+  await expect(input).toHaveValue("1");
+  const rows = dialog.locator("tbody tr");
+  await rows.first().dragTo(rows.last());
+  await expect(input).toHaveValue("4");
+  await dialog
+    .getByRole("button", { name: "Восстановить порядок Яндекса" })
+    .click();
+  await expect(input).toHaveValue("3");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(
+    await dialog
+      .locator(".order-scroll")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
+  await dialog.getByLabel("Показать").selectOption("ready");
+  await expect(input).toHaveCount(0);
+  expect(version).toBe(5);
+});
+
+test("completed playlist shows a separate range confirmation tied to its snapshot", async ({
+  page,
+}) => {
+  await mockReview(page);
+  const changes: unknown[] = [];
+  await page.route("**/api/migrations/9/tracks?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has("order_view"))
+      return route.fulfill({
+        json: {
+          migration_status: "COMPLETED",
+          order_playlists: [{ id: 2, name: "Копия", likes: false }],
+          items: [],
+          total: 0,
+          offset: 0,
+          limit: 50,
+        },
+      });
+    const changed = changes.length === 0;
+    return route.fulfill({
+      json: {
+        source_total: 2,
+        total: 2,
+        ordered: true,
+        destination_total: 2,
+        liked_total: null,
+        items: [1, 0].map((position, n) => ({
+          position,
+          draft_position: n,
+          target_position: n,
+          recorded_position: changed ? position : n,
+          decision: "READY",
+          occurrences: 1,
+          error: null,
+          track: resolved.track,
+          match: resolved,
+        })),
+        draft: {
+          version: 3,
+          changed,
+          can_apply: true,
+          snapshot: "v1",
+          target_id: "A".repeat(22),
+          differences: changed ? 2 : 0,
+          move: changed ? { start: 1, length: 1, before: 0 } : null,
+        },
+      },
+    });
+  });
+  await page.route("**/api/migrations/9/playlists/2/order", async (route) => {
+    changes.push(route.request().postDataJSON());
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Порядок треков" }).click();
+  await expect(page.getByText(/переместить трек №2 на место №1/)).toBeVisible();
+  expect(changes).toHaveLength(0);
+  const apply = page.getByRole("button", {
+    name: "Подтвердить перестановку в Spotify",
+  });
+  await apply.click();
+  await expect(apply).toHaveCount(0);
+  expect(changes).toEqual([
+    {
+      action: "apply",
+      version: 3,
+      snapshot: "v1",
+      target_id: "A".repeat(22),
+      copy_likes_to_playlist: false,
+    },
+  ]);
+});

@@ -810,3 +810,179 @@ def test_backfill_version_change_requires_explicit_retry(
     assert api.post(MIGRATION + "/retry").status_code == 202
     wait_for_migration(api, 1, "COMPLETED")
     assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3]]
+
+
+ORDER = MIGRATION + "/playlists/1/order"
+
+
+def get_order(api):
+    response = api.get(MIGRATION + "/tracks?playlist_id=1&order_view=compare")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_manual_draft_version_undo_and_likes(api, upstream):
+    seed(api, [1, 2, 1, 3], liked_copy=True, bound=False)
+    payload = {"action": "move", "version": 0, "source": 2, "to": 0}
+    assert api.post(ORDER, json=payload).status_code == 400
+    assert "draft" not in get_order(api)
+    payload["copy_likes_to_playlist"] = True
+    assert api.post(ORDER, json=payload).is_success
+    assert api.post(ORDER, json=payload).status_code == 409
+
+    def order():
+        page = api.get(
+            MIGRATION
+            + "/tracks?playlist_id=1&order_view=compare&copy_likes_to_playlist=true"
+        ).json()
+        return [r["position"] for r in page["items"]]
+
+    assert order() == [2, 0, 1, 3]
+    assert [r["position"] for r in get_order(api)["items"]] == [0, 1, 2, 3]
+    for version, action in [(1, "undo"), (2, "move"), (3, "discard")]:
+        assert api.post(
+            ORDER, json={**payload, "action": action, "version": version}
+        ).is_success
+        assert order() == ([2, 0, 1, 3] if action == "move" else [0, 1, 2, 3])
+    upstream.assert_not_called()
+
+
+def mock_reorder(upstream, model, mode="success"):
+    puts = []
+
+    def respond(request):
+        if request.url.path == "/v1/me":
+            return httpx.Response(
+                200, json={"account_id": "target-account", "id": "owner"}
+            )
+        if request.url.params.get("fields") == "id,owner(id),public":
+            return httpx.Response(
+                200, json={"id": TARGET, "owner": {"id": "owner"}, "public": False}
+            )
+        if request.method != "PUT":
+            return model.respond(request)
+        assert request.url.path == f"/v1/playlists/{TARGET}/items"
+        body = json.loads(request.content)
+        assert set(body) == {
+            "range_start",
+            "range_length",
+            "insert_before",
+            "snapshot_id",
+        }
+        assert body["snapshot_id"] == model.snapshot
+        puts.append(body)
+        if mode == "denied":
+            return httpx.Response(403)
+        i, n, j = body["range_start"], body["range_length"], body["insert_before"]
+        block = model.contents[i : i + n]
+        del model.contents[i : i + n]
+        model.contents[j:j] = block
+        model.version += 1
+        if mode == "lost":
+            raise httpx.ReadTimeout("Lost response")
+        return httpx.Response(200, json={"snapshot_id": model.snapshot})
+
+    upstream.side_effect = respond
+    return puts
+
+
+def apply_order(api):
+    draft = get_order(api)["draft"]
+    return api.post(
+        ORDER,
+        json={
+            "action": "apply",
+            **{k: draft[k] for k in ("snapshot", "version", "target_id")},
+        },
+    )
+
+
+def test_second_repeat_gap_and_restore(
+    api, upstream, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2, 1, 3], bound=False)
+    api.app.state.settings.staged_import_enabled = True
+    stale = confirmation(api)
+    assert api.post(
+        ORDER, json={"action": "move", "version": 0, "source": 2, "to": 3}
+    ).is_success
+    assert api.post(IMPORT, json=stale).status_code == 409
+    assert [r["position"] for r in get_order(api)["items"]] == [0, 1, 3, 2]
+    portion(api, [1, 3], "AWAITING_REVIEW", wait_for_migration)
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 3, 1]]
+    portion(api, [2], "COMPLETED", wait_for_migration)
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3, 1]]
+    assert api.post(ORDER, json={"action": "reset", "version": 1}).is_success
+    assert get_order(api)["draft"]["differences"] == 2
+    assert [r["source_position"] for r in journal(api)["items"]] == [0, 1, 3, 2]
+    puts = mock_reorder(upstream, spotify_playlist, "lost")
+    result = apply_order(api)
+    assert result.is_success, result.text
+    assert (
+        len(puts) == 1 and puts[0]["range_start"] == 3 and puts[0]["insert_before"] == 2
+    )
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 1, 3]]
+    assert [r["source_position"] for r in journal(api)["items"]] == [0, 1, 2, 3]
+    assert get_order(api)["draft"]["differences"] == 0
+
+
+@pytest.mark.parametrize("mode", ["version", "denied"])
+def test_no_replace_on_conflict_or_denied(
+    api, upstream, spotify_playlist, wait_for_migration, mode
+):
+    seed(api, [1, 2, 3], bound=False)
+    assert api.post(IMPORT, json=confirmation(api)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    assert api.post(
+        ORDER, json={"action": "move", "version": 0, "source": 2, "to": 0}
+    ).is_success
+    puts = mock_reorder(upstream, spotify_playlist, mode)
+    if mode == "version":
+        spotify_playlist.version += 1
+    assert apply_order(api).status_code == 409
+    assert len(puts) == (0 if mode == "version" else 1)
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3]]
+    assert get_order(api)["draft"]["differences"] == 3
+
+
+def test_moved_gap_follows_draft_across_portions(
+    api, spotify_playlist, wait_for_migration, upstream
+):
+    api.app.state.settings.staged_import_enabled = True
+    seed(api, [1, 2, 3, 4], bound=False)
+    portion(api, [1, 3, 4], "AWAITING_REVIEW", wait_for_migration)
+    assert api.post(
+        ORDER, json={"action": "move", "version": 0, "source": 1, "to": 0}
+    ).is_success
+    assert get_order(api)["draft"]["differences"] == 0
+    assert api.post(
+        ORDER, json={"action": "move", "version": 1, "source": 3, "to": 0}
+    ).is_success
+    assert api.get(PREVIEW + "?staged=true").status_code == 409
+    puts = mock_reorder(upstream, spotify_playlist)
+    assert apply_order(api).is_success
+    assert len(puts) == 1
+    portion(api, [2], "COMPLETED", wait_for_migration)
+    assert spotify_playlist.contents == [track_uri(i) for i in [4, 2, 1, 3]]
+    assert [r["source_position"] for r in journal(api)["items"]] == [3, 1, 0, 2]
+
+
+def test_full_manual_order_changes_only_private_copy(
+    api, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2, 1, 3], liked_copy=True, bound=False)
+    assert api.post(
+        ORDER,
+        json={
+            "action": "move",
+            "version": 0,
+            "source": 2,
+            "to": 3,
+            "copy_likes_to_playlist": True,
+        },
+    ).is_success
+    assert api.post(IMPORT, json=confirmation(api, copy=True)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3, 1]]
+    assert spotify_playlist.library_checks == [[track_uri(i) for i in [1, 2, 3]]]
+    assert get_order(api)["ordered"]

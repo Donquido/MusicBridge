@@ -22,7 +22,7 @@ from app.database.models import (
 from app.logging_config import logger
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
-from app.services import staged_import
+from app.services import playlist_order, staged_import
 from app.services.import_plan import (
     ConfirmedImport,
     OrderFilter,
@@ -609,6 +609,17 @@ def _filter_tracks(rows: Select, status: TrackFilter, query: str | None) -> Sele
     return rows
 
 
+@router.post("/{migration_id}/playlists/{playlist_id}/order")
+def change_playlist_order(
+    migration_id: int,
+    playlist_id: int,
+    change: playlist_order.OrderChange,
+    request: Request,
+) -> dict:
+    playlist_order.change_order(request, migration_id, playlist_id, change)
+    return {"ok": True}
+
+
 @router.get("/{migration_id}/tracks")
 def get_positions(
     migration_id: int,
@@ -667,7 +678,9 @@ def get_positions(
                 or after_track_id is not None
             ):
                 raise ApiError(400, "invalid_order_query")
-            if migration.phase != "MATCHING" or migration.confirmed_import is not None:
+            if migration.status != "COMPLETED" and (
+                migration.phase != "MATCHING" or migration.confirmed_import is not None
+            ):
                 raise ApiError(409, "migration_review_unavailable")
             extra, positions = order_page(
                 session,
@@ -677,8 +690,12 @@ def get_positions(
                 display=order_filter,
                 offset=offset,
                 limit=limit,
-                copy_likes=_copy_likes(migration, copy_likes_to_playlist),
+                copy_likes=playlist_order.copy_enabled(
+                    migration, _copy_likes(migration, copy_likes_to_playlist)
+                ),
             )
+            if extra["ordered"] and playlist_order.editable(migration):
+                extra["draft"] = playlist_order.describe(session, playlist, positions)
             total = extra.pop("total")
             rows = rows.where(PlaylistItem.position.in_(positions.keys()))
             if changed_track_id is not None:
@@ -686,13 +703,17 @@ def get_positions(
                     session, migration_id, changed_track_id
                 )
         else:
-            if playlist_id is None and migration.phase == "MATCHING":
+            if playlist_id is None and (
+                migration.phase == "MATCHING" or migration.status == "COMPLETED"
+            ):
                 sources, likes = source_playlists(session, migration)
                 extra["order_playlists"] = [
                     {"id": p.id, "name": p.name, "likes": p.id == likes}
                     for p in sources
                 ]
-                extra["copy_likes_to_playlist"] = _copy_likes(migration, None)
+                extra["copy_likes_to_playlist"] = playlist_order.copy_enabled(
+                    migration, _copy_likes(migration, None)
+                )
             rows = _filter_tracks(rows, status or default_status, q)
             if after_track_id is not None:
                 rows = rows.where(Track.id > after_track_id)
@@ -739,6 +760,8 @@ def get_positions(
                     source_album_id=position.source_album_id,
                 )
             items.append(item)
+        if order_view:
+            items.sort(key=lambda r: r["draft_position"])
         return {
             "offset": offset,
             "limit": limit,
