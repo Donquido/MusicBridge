@@ -110,6 +110,10 @@ class MigrationWorker:
                 c["name"] for c in schema.get_columns("matches")
             }:
                 return
+            if "insertions" not in {
+                c["name"] for c in schema.get_columns("import_portions")
+            }:
+                return
             columns = schema.get_columns("migrations")
             import_columns = schema.get_columns("import_items")
             playlist_columns = schema.get_columns("playlists")

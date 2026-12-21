@@ -1,4 +1,4 @@
-"""Plan one explicitly confirmed portion. Only append-safe playlist writes are eligible."""
+"""Plan one explicitly confirmed portion. Keep each occurrence identified by its source position."""
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -95,11 +95,12 @@ def draft(session: Session, job: Migration, copy: bool) -> tuple[ImportPlan, boo
             elif playlist.creation_status != SKIPPED:
                 prefix = previous.get(playlist.target_playlist_id, [])
                 dest.previous_positions = prefix
-                last = prefix[-1] if prefix else -1
-                dest.source_positions = [i for i in ready if i > last]
-                plan.backfill += len(
-                    ready.keys() - set(prefix) - set(dest.source_positions)
-                )
+                existing = set(prefix)
+                dest.source_positions = [i for i in ready if i not in existing]
+                if prefix:
+                    dest.target_id = playlist.target_playlist_id
+                    dest.desired_positions = sorted(prefix + dest.source_positions)
+                    plan.backfill += sum(i < prefix[-1] for i in dest.source_positions)
         collection.destinations = [
             d for d in collection.destinations if d.source_positions
         ]
@@ -126,7 +127,7 @@ def summary(
         "backfill": plan.backfill,
     }
     blocked = [] if connected else ["spotify_connection_unavailable"]
-    deferred = remaining["search"] + remaining["review"] + remaining["backfill"]
+    deferred = remaining["search"] + remaining["review"]
     if not data["destination_items"] and (plan.revision == 1 or deferred):
         blocked.append("no_ready_items")
     for row, collection in zip(data["collections"], plan.collections, strict=True):
@@ -172,6 +173,12 @@ def confirm(
             revision=plan.revision,
             preview_token=token,
             snapshot=snapshot,
+            # Protect even the interval between confirmation and the first write from downgrade.
+            insertions={}
+            if any(
+                d.desired_positions for c in plan.collections for d in c.destinations
+            )
+            else None,
             checkpoint={key: getattr(job, key) for key in CHECKPOINT},
             status="IMPORTING",
         )
@@ -199,7 +206,8 @@ def finish(session: Session, job: Migration) -> None:
     portion = session.get_one(ImportPortion, (job.id, job.options["staged_revision"]))
     portion.status = "COMPLETED"
     plan = ConfirmedImport.model_validate(portion.snapshot).plan
-    if plan.backfill or any(
+    # Old confirmations may have deliberately deferred interior gaps.
+    if (plan.backfill and portion.insertions is None) or any(
         p.decision in {"PENDING", "REVIEW_REQUIRED", "ERROR"}
         for c in plan.collections
         for p in c.positions

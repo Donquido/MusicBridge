@@ -35,6 +35,10 @@ class PlannedPosition(BaseModel):
 
 
 class Destination(BaseModel):
+    target_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    desired_positions: list[int] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     previous_positions: list[int] = Field(
         default_factory=list, exclude_if=lambda value: not value
     )

@@ -328,6 +328,7 @@ class ImportPortion(Base):
     preview_token: Mapped[str]
     snapshot: Mapped[dict] = mapped_column(JSON)
     checkpoint: Mapped[dict] = mapped_column(JSON)
+    insertions: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     status: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()

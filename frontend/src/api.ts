@@ -47,6 +47,15 @@ export interface SpotifyUsage {
 }
 
 export interface MigrationProgress {
+  playlist_conflict?: {
+    name: string;
+    target_id: string;
+    expected_count: number;
+    actual_count: number;
+    position: number | null;
+    expected: string | null;
+    actual: string | null;
+  };
   staged_enabled?: boolean;
   staged_revision?: number;
   search?: {

@@ -390,3 +390,35 @@ test("switches legacy search explicitly and shows deferred progress", async ({
     page.getByText(/Исчерпали лимит попыток из-за ошибок 1/),
   ).toBeVisible();
 });
+
+test("shows the first differing playlist occurrence before retry", async ({
+  page,
+}) => {
+  await mockProgress(page, {
+    ...sample,
+    phase: "IMPORTING",
+    status: "FAILED",
+    error: "spotify_playlist_content_conflict",
+    staged_revision: 2,
+    playlist_conflict: {
+      name: "Копия",
+      target_id: "A".repeat(22),
+      expected_count: 2,
+      actual_count: 3,
+      position: 2,
+      expected: "spotify:track:C",
+      actual: "spotify:track:X",
+    },
+  });
+  await page.goto("/#migration/9");
+  const diff = page
+    .getByRole("alert")
+    .filter({ hasText: "Первое расхождение" });
+  await expect(diff).toContainText("на позиции 2");
+  await expect(diff).toContainText("spotify:track:C");
+  await expect(diff).toContainText("spotify:track:X");
+  await expect(diff.getByRole("link")).toHaveAttribute(
+    "href",
+    "https://open.spotify.com/playlist/" + "A".repeat(22),
+  );
+});

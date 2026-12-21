@@ -85,7 +85,7 @@ class SpotifyPlaylist:
         assert method == "POST"
         body = json.loads(request.content)
         position, items = body["position"], body["uris"]
-        assert position == len(self.contents)
+        assert 0 <= position <= len(self.contents)
         assert 1 <= len(items) <= 100
         self.posts.append((position, items))
         outcome = self.outcomes.pop(0) if self.outcomes else "success"
@@ -622,7 +622,7 @@ def test_staged_quota_restart_append_and_replay(
         assert restarted.get(MIGRATION + "/report").json()["counts"]["added"] == 3
 
 
-def test_staged_gap_not_appended_and_cancel_keeps_import(
+def test_staged_gap_preview_and_cancel_keeps_import(
     api, spotify_playlist, wait_for_migration
 ):
     seed(api, [1, 2])
@@ -637,7 +637,7 @@ def test_staged_gap_not_appended_and_cancel_keeps_import(
     with worker.write() as session:
         verify_match(session.get_one(Match, 1))
     draft = staged_preview(api)
-    assert draft["remaining"]["backfill"] == 1 and not draft["can_confirm"]
+    assert draft["remaining"]["backfill"] == 1 and draft["can_confirm"]
     assert api.post(MIGRATION + "/cancel").status_code == 200
     assert api.get(MIGRATION + "/report").json()["counts"]["added"] == 1
     assert spotify_playlist.contents == [track_uri(2)]
@@ -691,3 +691,122 @@ def test_staged_multiple_batches_and_explicit_finish(
     )
     wait_for_migration(api, 1, "COMPLETED")
     upstream.assert_not_called()
+
+
+def portion(api, numbers, status, wait_for_migration):
+    with api.app.state.migration_worker.write() as session:
+        for match in session.scalars(select(Match)):
+            if int(match.target_track_id) in numbers:
+                verify_match(match)
+    draft = staged_preview(api)
+    assert draft["can_confirm"]
+    response = api.post(
+        IMPORT, json={"preview_token": draft["preview_token"], "staged": True}
+    )
+    assert response.status_code == 200, response.text
+    return wait_for_migration(api, 1, status)
+
+
+@pytest.mark.parametrize(
+    "source,initial,late,positions",
+    [
+        ([1, 2, 3, 4, 5], [1, 3, 5], [[4], [2]], [2, 1]),
+        ([1, 2, 1, 3], [1, 3], [[2]], [1]),
+        ([1, 2, 3, 4], [2, 3], [[1, 4]], [0, 3]),
+        ([1] + [2] * 101 + [3], [1, 3], [[2]], [1, 101]),
+    ],
+)
+def test_insert_by_occurrence(
+    api, spotify_playlist, wait_for_migration, source, initial, late, positions
+):
+    seed(api, source, bound=False)
+    api.app.state.settings.staged_import_enabled = True
+    portion(api, initial, "AWAITING_REVIEW", wait_for_migration)
+    spotify_playlist.outcomes = ["after"]
+    ready = set(initial)
+    for group in late:
+        ready.update(group)
+        portion(
+            api,
+            group,
+            "COMPLETED" if ready == set(source) else "AWAITING_REVIEW",
+            wait_for_migration,
+        )
+        assert spotify_playlist.contents == [track_uri(i) for i in source if i in ready]
+    assert [pos for pos, _ in spotify_playlist.posts[1:]] == positions
+    assert len(spotify_playlist.created) == 1
+    items = [
+        item
+        for offset in range(0, len(source), 100)
+        for item in journal(api, offset)["items"]
+    ]
+    assert [(r["source_position"], r["target_position"], r["uri"]) for r in items] == [
+        (i, i, track_uri(n)) for i, n in enumerate(source)
+    ]
+    if len(source) == 103:
+        assert items[100]["batch_index"] + 1 == items[101]["batch_index"]
+    assert items[source.index(late[0][0])]["status"] == "CONFIRMED_AFTER_ATTEMPT"
+
+
+@pytest.mark.parametrize("edit", ["extra", "swap", "version", "race"])
+def test_backfill_conflict(api, spotify_playlist, wait_for_migration, edit):
+    seed(api, [1, 2, 3])
+    api.app.state.settings.staged_import_enabled = True
+    portion(api, [1, 3], "AWAITING_REVIEW", wait_for_migration)
+    if edit == "race":
+        spotify_playlist.outcomes = ["edit"]
+    else:
+        spotify_playlist.version += 1
+        if edit == "extra":
+            spotify_playlist.contents.insert(1, track_uri(9))
+        if edit == "swap":
+            spotify_playlist.contents.reverse()
+    failed = portion(api, [2], "FAILED", wait_for_migration)
+    assert failed["error"] == "spotify_playlist_content_conflict"
+    diff = api.get(MIGRATION + "/progress").json()["playlist_conflict"]
+    assert diff["position"] == {"extra": 2, "version": None, "swap": 1, "race": 1}[edit]
+    assert diff["actual_count"] == len(spotify_playlist.contents)
+    assert len(spotify_playlist.posts) == (2 if edit == "race" else 1)
+    assert [r["target_position"] for r in journal(api)["items"]] == [0, 1, None]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_insertion_restart(
+    api, spotify_playlist, wait_for_migration, monkeypatch, accepted
+):
+    monkeypatch.setenv("STAGED_IMPORT_ENABLED", "true")
+    api.app.state.settings.staged_import_enabled = True
+    seed(api, [1, 2, 3])
+    portion(api, [1, 3], "AWAITING_REVIEW", wait_for_migration)
+    if accepted:
+
+        def crash(*args, **kwargs):
+            raise OSError("SQLite commit interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("app.services.playlist_filling._commit_insertion", crash)
+            portion(api, [2], "FAILED", wait_for_migration)
+    else:
+        spotify_playlist.outcomes = ["before"]
+        portion(api, [2], "FAILED", wait_for_migration)
+    assert journal(api)["counts"] == {"SAVED": 2, "IN_FLIGHT": 1}
+    api.app.state.migration_worker.close()
+    with TestClient(create_app()) as restarted:
+        assert restarted.post(MIGRATION + "/retry").status_code == 202
+        wait_for_migration(restarted, 1, "COMPLETED")
+        assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3]]
+        assert len(spotify_playlist.posts) == (2 if accepted else 3)
+
+
+def test_backfill_version_change_requires_explicit_retry(
+    api, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2, 3])
+    api.app.state.settings.staged_import_enabled = True
+    portion(api, [1, 3], "AWAITING_REVIEW", wait_for_migration)
+    spotify_playlist.version += 1
+    portion(api, [2], "FAILED", wait_for_migration)
+    assert len(spotify_playlist.posts) == 1
+    assert api.post(MIGRATION + "/retry").status_code == 202
+    wait_for_migration(api, 1, "COMPLETED")
+    assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3]]

@@ -46,6 +46,12 @@ def _pending_playlists(session: Session, plan: ImportPlan) -> dict[int, Destinat
             )
         )
     }
+    for playlist_id, destination in destinations.items():
+        if destination.target_id and (
+            playlist_id not in rows
+            or rows[playlist_id].target_playlist_id != destination.target_id
+        ):
+            raise ApiError(409, "playlist_destination_not_confirmed")
     if rows.keys() != destinations.keys():
         raise ApiError(409, "playlist_creation_plan_invalid")
     return {

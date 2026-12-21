@@ -3,14 +3,14 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import batched
+from itertools import batched, groupby
 
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.api.spotify_auth import SpotifySession
-from app.database.models import ImportItem, Migration, Playlist
+from app.database.models import ImportItem, ImportPortion, Migration, Playlist
 from app.logging_config import logger
 from app.providers.spotify import (
     PLAYLIST_ADD_LIMIT,
@@ -30,6 +30,7 @@ FINISHED_BATCH = ("SAVED", "CONFIRMED_AFTER_ATTEMPT")
 class PlaylistTarget:
     id: int
     spotify_id: str
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ def playlist_items_for(migration_id: int, target_id: str | None):
     return (
         ImportItem.migration_id == migration_id,
         ImportItem.target_playlist_id == target_id,
-        ImportItem.target_position.is_not(None),
+        ImportItem.source_position.is_not(None),
     )
 
 
@@ -119,6 +120,12 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
                 update={"source_positions": prefix + destination.source_positions}
             ),
         )
+        if destination.desired_positions:
+            if target_id != destination.target_id or not row.fill_snapshot_id:
+                raise ApiError(409, "playlist_destination_not_confirmed")
+            _prepare_insertions(session, plan, destination, planned)
+            targets.append(PlaylistTarget(row.id, target_id, plan.revision))
+            continue
         stored = list(
             session.execute(
                 select(
@@ -161,29 +168,22 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
     return targets
 
 
-def _observe(
+def _read_content(
     reader: SpotifySession,
     target: PlaylistTarget,
-    before: list[str],
-    *,
+    snapshot: str,
     can_run: Callable[[], bool],
-    known_snapshot: str | None = None,
-    after: list[str] | None = None,
-) -> ObservedContent | None:
-    if not can_run():
-        return None
-    snapshot = reader.playlist_snapshot(target.spotify_id)
-    # A previously verified or acknowledged version needs no new page reads.
-    if after is None and snapshot == known_snapshot:
-        return ObservedContent(snapshot)
-    lengths = {len(before), len(after)} if after is not None else {len(before)}
+    lengths: set[int] | None = None,
+) -> list[str | None] | None:
     observed: list[str | None] = []
     total: int | None = None
     while total is None or len(observed) < total:
         if not can_run():
             return None
         page = reader.playlist_items_page(target.spotify_id, len(observed))
-        if page.total not in lengths or (total is not None and total != page.total):
+        if (lengths is not None and page.total not in lengths) or (
+            total is not None and total != page.total
+        ):
             raise ApiError(409, CONTENT_CONFLICT)
         total = page.total
         if page.offset != len(observed):
@@ -201,6 +201,28 @@ def _observe(
     # Paging must have read a single version, including when two edits preserve length.
     if reader.playlist_snapshot(target.spotify_id) != snapshot:
         raise ApiError(409, CONTENT_CONFLICT)
+    return observed
+
+
+def _observe(
+    reader: SpotifySession,
+    target: PlaylistTarget,
+    before: list[str],
+    *,
+    can_run: Callable[[], bool],
+    known_snapshot: str | None = None,
+    after: list[str] | None = None,
+) -> ObservedContent | None:
+    if not can_run():
+        return None
+    snapshot = reader.playlist_snapshot(target.spotify_id)
+    # A previously verified or acknowledged version needs no new page reads.
+    if after is None and snapshot == known_snapshot:
+        return ObservedContent(snapshot)
+    lengths = {len(before), len(after)} if after is not None else {len(before)}
+    observed = _read_content(reader, target, snapshot, can_run, lengths)
+    if observed is None:
+        return None
     if observed == before:
         return ObservedContent(snapshot)
     if after is not None and observed == after:
@@ -377,8 +399,250 @@ def run_playlist_filling(
         if reader.account_id != plan.target_account_id:
             raise ReauthorizationRequired
         for target in targets:
-            if not _fill_playlist(
+            fill = _insert_missing if target.revision else _fill_playlist
+            if not fill(
                 engine, reader, plan.migration_id, target, can_run=can_run, write=write
             ):
                 return False
     return can_run()
+
+
+def _prepare_insertions(
+    session: Session,
+    plan: ImportPlan,
+    destination: Destination,
+    planned: list[tuple[int, int, str]],
+) -> None:
+    """The confirmed plan holds desired order. Only confirmed rows have a Spotify index."""
+    previous = destination.previous_positions
+    desired = destination.desired_positions
+    expected = {i: (match, uri) for i, match, uri in planned}
+    rows = list(
+        session.scalars(
+            select(ImportItem)
+            .where(*playlist_items_for(plan.migration_id, destination.target_id))
+            .order_by(ImportItem.target_position)
+        )
+    )
+    stored = {r.source_position for r in rows}
+    present = [r for r in rows if r.status in FINISHED_BATCH]
+    confirmed = [r.source_position for r in present]
+    if (
+        desired != sorted(expected)
+        or len(desired) != len(planned)
+        or stored not in (set(previous), set(desired))
+        or not set(previous).issubset(confirmed)
+        or confirmed != sorted(confirmed)
+        or any(r.target_position != index for index, r in enumerate(present))
+        or any(
+            expected.get(r.source_position) != (r.match_id, r.track_uri) for r in rows
+        )
+    ):
+        raise ApiError(409, "playlist_journal_conflict")
+    if stored == set(previous):
+        for index in destination.source_positions:
+            match, uri = expected[index]
+            session.add(
+                ImportItem(
+                    migration_id=plan.migration_id,
+                    match_id=match,
+                    source_position=index,
+                    target_playlist_id=destination.target_id,
+                    track_uri=uri,
+                    status="PENDING",
+                )
+            )
+
+
+def _checkpoint(
+    session: Session, mid: int, target: PlaylistTarget, state: dict
+) -> None:
+    portion = session.get_one(ImportPortion, (mid, target.revision))
+    portion.insertions = {**(portion.insertions or {}), str(target.id): state}
+
+
+def _commit_insertion(
+    session: Session,
+    mid: int,
+    target: PlaylistTarget,
+    state: dict,
+    snapshot: str,
+    result: str,
+) -> None:
+    start = state["position"]
+    after = state["after"]
+    # SQLite checks uniqueness on each row, even inside a transaction.
+    rows = {
+        r.source_position: r
+        for r in session.scalars(
+            select(ImportItem).where(
+                *playlist_items_for(mid, target.spotify_id),
+                (ImportItem.target_position >= start)
+                | (ImportItem.status == "IN_FLIGHT"),
+            )
+        )
+    }
+    if set(rows) != set(after[start:]):
+        raise ApiError(409, "playlist_journal_conflict")
+    for row in rows.values():
+        row.target_position = None
+    session.flush()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for position, index in enumerate(after[start:], start):
+        row = rows[index]
+        row.target_position = position
+        if row.status == "IN_FLIGHT":
+            row.status = result
+            row.imported_at = now
+            row.error_message = None
+    session.get_one(Playlist, target.id).fill_snapshot_id = snapshot
+    session.get_one(Migration, mid).rate_limit_retried = False
+    _checkpoint(
+        session,
+        mid,
+        target,
+        {**state, "status": result, "snapshot": snapshot, "conflict": None},
+    )
+
+
+def _insert_missing(
+    engine: Engine,
+    reader: SpotifySession,
+    migration_id: int,
+    target: PlaylistTarget,
+    *,
+    can_run: Callable[[], bool],
+    write: Callable[[], AbstractContextManager[Session]],
+) -> bool:
+    with Session(engine) as session:
+        snapshot = session.get_one(Playlist, target.id).fill_snapshot_id
+        portion = session.get_one(ImportPortion, (migration_id, target.revision))
+        state = (portion.insertions or {}).get(str(target.id), {})
+        rows = session.scalars(
+            select(ImportItem)
+            .where(*playlist_items_for(migration_id, target.spotify_id))
+            .order_by(ImportItem.source_position)
+        ).all()
+    uris = {r.source_position: r.track_uri for r in rows}
+    present = [r.source_position for r in rows if r.status in FINISHED_BATCH]
+    # Walk desired order once. Each run of holes ends at a confirmed occurrence.
+    batches = (
+        batch
+        for done, run in groupby(rows, lambda r: r.status in FINISHED_BATCH)
+        if not done
+        for batch in batched(run, PLAYLIST_ADD_LIMIT)
+    )
+    batch_index = (
+        max(
+            (
+                r.batch_index
+                for r in rows
+                if r.batch_index is not None and r.status in FINISHED_BATCH
+            ),
+            default=-1,
+        )
+        + 1
+    )
+    batch = next(batches, None)
+    # Explicit retry after showing a version-only conflict may accept that exact
+    # version, but only after another complete sequence check.
+    accepted_version = (state.get("conflict") or {}).get("version")
+    sent = False
+    acknowledged = None
+    while can_run():
+        version = reader.playlist_snapshot(target.spotify_id)
+        observed = _read_content(reader, target, version, can_run)
+        if observed is None:
+            return False
+        before = [uris[i] for i in present]
+        attempted = state.get("status") == "IN_FLIGHT"
+        if attempted:
+            if (
+                not batch
+                or state["before"] != present
+                or state["after"]
+                != sorted(present + [r.source_position for r in batch])
+            ):
+                raise ApiError(409, "playlist_journal_conflict")
+            if observed == [uris[i] for i in state["after"]]:
+                with write() as session:
+                    _commit_insertion(
+                        session,
+                        migration_id,
+                        target,
+                        state,
+                        version,
+                        "SAVED"
+                        if acknowledged == version
+                        else "CONFIRMED_AFTER_ATTEMPT",
+                    )
+                present = state["after"]
+                before = observed
+                snapshot = version
+                batch = next(batches, None)
+                batch_index += 1
+                state = {}
+                sent = False
+        if observed != before or version not in (snapshot, accepted_version):
+            index = next(
+                (
+                    i
+                    for i, (a, b) in enumerate(zip(before, observed, strict=False))
+                    if a != b
+                ),
+                min(len(before), len(observed)),
+            )
+            conflict = {
+                "playlist_id": target.id,
+                "version": version if observed == before else None,
+                "expected_count": len(before),
+                "actual_count": len(observed),
+                "position": index + 1 if observed != before else None,
+                "expected": before[index] if index < len(before) else None,
+                "actual": observed[index] if index < len(observed) else None,
+            }
+            with write() as session:
+                _checkpoint(
+                    session, migration_id, target, {**state, "conflict": conflict}
+                )
+            raise ApiError(409, CONTENT_CONFLICT)
+        accepted_version = None
+        if sent:
+            raise WriteOutcomeUnknown(502)
+        if not batch:
+            with write() as session:
+                session.get_one(Playlist, target.id).filled_at = datetime.now(
+                    UTC
+                ).replace(tzinfo=None)
+            return can_run()
+        indices = [r.source_position for r in batch]
+        position = sum(i < indices[0] for i in present)
+        state = {
+            "status": "IN_FLIGHT",
+            "before": present,
+            "after": present[:position] + indices + present[position:],
+            "position": position,
+            "snapshot": version,
+        }
+        with write() as session:
+            if session.get_one(Migration, migration_id).status != "IMPORTING":
+                return False
+            session.get_one(Playlist, target.id).fill_snapshot_id = version
+            snapshot = version
+            _checkpoint(session, migration_id, target, state)
+            for row in _batch_items(session, batch):
+                row.status = "IN_FLIGHT"
+                row.batch_index = batch_index
+                row.save_attempts += 1
+                row.error_message = None
+        if not can_run():
+            return False
+        # The snapshot check and POST aren't atomic. Always read back before committing.
+        sent = True
+        try:
+            acknowledged = reader.add_playlist_items(
+                target.spotify_id, [uris[i] for i in indices], position
+            )
+        except WriteOutcomeUnknown:
+            acknowledged = None
+    return False

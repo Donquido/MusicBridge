@@ -370,6 +370,7 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
       ? quotaMessage(progress)
       : (messages[progress.status] ??
         (progress.error ? errorMessage(progress.error) : null));
+  const conflict = progress.playlist_conflict;
   const current = progress.current_track;
   const importCounts = progress.import_counts;
 
@@ -383,6 +384,49 @@ function ProgressDetails({ progress }: { progress: MigrationProgress }) {
           </div>
           <MigrationStatus status={progress.status} />
         </div>
+        {conflict && (
+          <section role="alert">
+            <h3>
+              Запись остановлена ·{" "}
+              <a
+                href={`https://open.spotify.com/playlist/${conflict.target_id}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {conflict.name}
+              </a>
+            </h3>
+            {conflict.position === null ? (
+              <p>
+                Версия плейлиста изменилась, порядок треков совпадает. Повторный
+                запуск подтвердит эту версию после сверки.
+              </p>
+            ) : (
+              <>
+                <p>
+                  Ожидалось треков — {conflict.expected_count}, в Spotify —{" "}
+                  {conflict.actual_count}.
+                </p>
+                <p>
+                  Первое расхождение на позиции {conflict.position}. Ожидалось{" "}
+                  <code>{conflict.expected ?? "конец списка"}</code>, в Spotify{" "}
+                  <code>
+                    {conflict.actual ??
+                      (conflict.position > conflict.actual_count
+                        ? "конец списка"
+                        : "недоступный трек")}
+                  </code>
+                  .
+                </p>
+                <p>
+                  Проверь изменения в Spotify. При повторном запуске приложение
+                  заново сверит плейлист. Пока порядок отличается, запись не
+                  продолжится.
+                </p>
+              </>
+            )}
+          </section>
+        )}
         {progress.search && (
           <>
             <p>

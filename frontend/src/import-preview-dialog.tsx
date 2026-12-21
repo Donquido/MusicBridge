@@ -126,8 +126,9 @@ export function ImportPreviewDialog({
               </p>
               {preview.remaining.backfill > 0 && (
                 <p>
-                  Ждут вставки на исходное место — {preview.remaining.backfill}.
-                  В конец плейлиста они не попадут.
+                  В эту порцию входят вставки на исходные места —{" "}
+                  {preview.remaining.backfill}. Перед записью проверим порядок в
+                  Spotify.
                 </p>
               )}
               <p>

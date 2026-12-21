@@ -12,6 +12,7 @@ from app.api.spotify_auth import spotify_read_session
 from app.database.models import (
     WAITING_PLAYLIST_RESOLUTION,
     ImportItem,
+    ImportPortion,
     Match,
     Migration,
     Playlist,
@@ -198,7 +199,20 @@ def get_migration_progress(
         if request.app.state.settings.staged_import_enabled:
             result["staged_enabled"] = True
         if migration.options.get("staged_revision"):
-            result["staged_revision"] = migration.options["staged_revision"]
+            revision = migration.options["staged_revision"]
+            result["staged_revision"] = revision
+            if migration.error_message == "spotify_playlist_content_conflict":
+                portion = session.get_one(ImportPortion, (migration.id, revision))
+                for state in (portion.insertions or {}).values():
+                    if state.get("conflict"):
+                        diff = state["conflict"]
+                        playlist = session.get_one(Playlist, diff["playlist_id"])
+                        result["playlist_conflict"] = {
+                            **diff,
+                            "name": playlist.name,
+                            "target_id": playlist.target_playlist_id,
+                        }
+                        break
         return result
 
 
@@ -519,7 +533,7 @@ def import_items(
             if playlist is None or playlist.migration_id != migration_id:
                 raise ApiError(404, "migration_collection_not_found")
             criteria = playlist_items_for(migration_id, playlist.target_playlist_id)
-            order = ImportItem.target_position
+            order = ImportItem.target_position.nulls_last()
             destination = "private_playlist"
         counts = dict(
             session.execute(
