@@ -111,7 +111,14 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
         ):
             raise ApiError(409, "playlist_destination_not_confirmed")
 
-        planned = _planned_items(collection, destinations[row.id])
+        destination = destinations[row.id]
+        prefix = destination.previous_positions
+        planned = _planned_items(
+            collection,
+            destination.model_copy(
+                update={"source_positions": prefix + destination.source_positions}
+            ),
+        )
         stored = list(
             session.execute(
                 select(
@@ -128,14 +135,13 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
                 .order_by(ImportItem.target_position)
             )
         )
-        if stored:
-            expected = [
-                (*item, index, index // PLAYLIST_ADD_LIMIT)
-                for index, item in enumerate(planned)
-            ]
-            if stored != expected:
-                raise ApiError(409, "playlist_journal_conflict")
-        else:
+        expected = [
+            (*item, index, index // PLAYLIST_ADD_LIMIT)
+            for index, item in enumerate(planned)
+        ]
+        if stored != expected and stored != expected[: len(prefix)]:
+            raise ApiError(409, "playlist_journal_conflict")
+        if len(stored) < len(expected):
             session.add_all(
                 ImportItem(
                     migration_id=plan.migration_id,
@@ -147,7 +153,9 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
                     batch_index=index // PLAYLIST_ADD_LIMIT,
                     status="PENDING",
                 )
-                for index, (source_position, match_id, uri) in enumerate(planned)
+                for index, (source_position, match_id, uri) in enumerate(
+                    planned[len(prefix) :], start=len(prefix)
+                )
             )
         targets.append(PlaylistTarget(row.id, target_id))
     return targets
@@ -325,9 +333,8 @@ def _fill_playlist(
     for row in rows:
         assert row.track_uri is not None
         expected.append(row.track_uri)
-    for batch in batched(rows, PLAYLIST_ADD_LIMIT):
-        if batch[0].status in FINISHED_BATCH:
-            continue
+    unfinished = (row for row in rows if row.status not in FINISHED_BATCH)
+    for batch in batched(unfinished, PLAYLIST_ADD_LIMIT):
         snapshot = _deliver_batch(
             reader,
             migration_id,

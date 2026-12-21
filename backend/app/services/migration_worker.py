@@ -19,6 +19,7 @@ from app.database.credentials import CredentialError
 from app.database.models import (
     ACTIVE_MIGRATION_STATES,
     WAITING_PLAYLIST_RESOLUTION,
+    ImportPortion,
     Match,
     Migration,
     SearchQueue,
@@ -28,7 +29,7 @@ from app.database.queries import read_credentials
 from app.logging_config import logger
 from app.matching.search import SearchReader
 from app.providers import spotify, yandex
-from app.services import match_cache
+from app.services import match_cache, staged_import
 from app.services.import_plan import ConfirmedImport
 from app.services.liked_import import run_liked_import
 from app.services.matching import (
@@ -96,7 +97,12 @@ class MigrationWorker:
         schema = inspect(self.engine)
         if not all(
             schema.has_table(name)
-            for name in ("spotify_usage", "search_queue", "match_cache")
+            for name in (
+                "spotify_usage",
+                "search_queue",
+                "match_cache",
+                "import_portions",
+            )
         ):
             return
         try:
@@ -229,6 +235,10 @@ class MigrationWorker:
         with self._idle:
             self._idle.wait_for(lambda: self._executing_id not in migration_ids)
 
+    @property
+    def executing(self) -> bool:
+        return self._executing_id is not None
+
     def wake(self) -> None:
         self._wake.set()
 
@@ -249,6 +259,12 @@ class MigrationWorker:
             "AWAITING_REVIEW",
             "READY",
         ):
+            if migration.phase == "IMPORTING" and migration.options.get(
+                "staged_revision"
+            ):
+                session.get_one(
+                    ImportPortion, (migration.id, migration.options["staged_revision"])
+                ).status = "CANCELLED"
             migration.status = "CANCELLED"
             migration.resume_at = None
             migration.current_track_id = None
@@ -550,7 +566,10 @@ class MigrationWorker:
                 migration.current_track_id = None
                 migration.error_message = None
                 if new == "COMPLETED":
-                    migration.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                    if migration.options.get("staged_revision"):
+                        staged_import.finish(session, migration)
+                    if migration.status == "COMPLETED":
+                        migration.completed_at = datetime.now(UTC).replace(tzinfo=None)
                 self._log_status(migration)
 
     def _fail(
@@ -573,6 +592,10 @@ class MigrationWorker:
         if migration.status != "PAUSED":
             migration.status = wait_status or "FAILED"
         if wait_status is not None:
+            if migration.phase == "IMPORTING" and migration.options.get(
+                "staged_revision"
+            ):
+                migration.rate_limit_retried = True
             if retry_after is None and wait_status == "WAITING_RATE_LIMIT":
                 retry_after = 1
             migration.resume_at = (

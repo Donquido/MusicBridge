@@ -57,7 +57,9 @@ export function MigrationReview({
   const [bulkPending, setBulkPending] = useState(false);
   const [copy, setCopy] = useState<boolean>();
   const [order, setOrder] = useState<number>();
-  const [opened, setOpened] = useState<number | "preview" | null>(null);
+  const [opened, setOpened] = useState<number | "preview" | "staged" | null>(
+    null,
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -185,7 +187,17 @@ export function MigrationReview({
             Порядок треков
           </Button>
         ) : null}
-        {online && (
+        {page?.staged_enabled &&
+          (editable || page.migration_status === "WAITING_RATE_LIMIT") && (
+            <Button
+              variant="outline"
+              disabled={locked}
+              onClick={() => setOpened("staged")}
+            >
+              Перенести готовые сейчас
+            </Button>
+          )}
+        {online && !page?.staged_started && (
           <Button disabled={locked} onClick={() => setOpened("preview")}>
             Предпросмотр импорта
           </Button>
@@ -506,24 +518,25 @@ export function MigrationReview({
           initial={order}
           playlists={page.order_playlists}
           copy={copy ?? page.copy_likes_to_playlist ?? false}
-          setCopy={setCopy}
+          setCopy={page.staged_started ? undefined : setCopy}
           editable={editable}
           waitMessage={waitMessage}
           onChanged={reload}
           onClose={() => setOrder(undefined)}
           onPreview={
-            online
+            (online && !page.staged_started) || opened === "staged"
               ? () => {
                   setOrder(undefined);
-                  setOpened("preview");
+                  setOpened(opened === "staged" ? "staged" : "preview");
                 }
               : undefined
           }
         />
       )}
-      {opened === "preview" && order === undefined && (
+      {(opened === "preview" || opened === "staged") && order === undefined && (
         <ImportPreviewDialog
           key={String(copy)}
+          staged={opened === "staged"}
           copy={copy}
           setCopy={setCopy}
           onOrder={page?.order_playlists?.length ? setOrder : undefined}

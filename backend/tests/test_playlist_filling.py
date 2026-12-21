@@ -1,3 +1,4 @@
+import csv
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy import select
 
 from app.database.models import (
     ImportItem,
+    ImportPortion,
     Match,
     Migration,
     Playlist,
@@ -474,3 +476,218 @@ def test_quota_on_reconciliation_resumes_without_second_post(
     wait_for_migration(api, 1, "COMPLETED")
     assert journal(api)["counts"] == {"CONFIRMED_AFTER_ATTEMPT": 2}
     assert spotify_playlist.posts == [(0, [track_uri(1), track_uri(2)])]
+
+
+def verify_match(match):
+    match.candidates = [
+        {
+            "id": match.target_track_id,
+            "uri": f"spotify:track:{match.target_track_id}",
+            "is_playable": True,
+        }
+    ]
+
+
+def staged_preview(api):
+    response = api.get(PREVIEW, params={"staged": True})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_staged_gate_and_unverified_tracks(api, upstream):
+    seed(api, [1])
+    assert api.get(PREVIEW + "?staged=true").status_code == 409
+    assert (
+        api.post(IMPORT, json={**confirmation(api), "staged": True}).status_code == 409
+    )
+    api.app.state.settings.staged_import_enabled = True
+    draft = staged_preview(api)
+    assert not draft["can_confirm"] and draft["remaining"]["review"] == 1
+    assert (
+        api.post(
+            IMPORT, json={"staged": True, "preview_token": draft["preview_token"]}
+        ).status_code
+        == 409
+    )
+    upstream.assert_not_called()
+
+
+def test_staged_quota_restart_append_and_replay(
+    api, upstream, spotify_playlist, wait_for_migration, monkeypatch
+):
+
+    monkeypatch.setenv("STAGED_IMPORT_ENABLED", "true")
+    api.app.state.settings.staged_import_enabled = True
+    seed(api, [1, 1, 2, None], bound=False, liked_copy=True)
+    worker = api.app.state.migration_worker
+    deadline = time() + 3600
+    with worker.write() as session:
+        job = session.get_one(Migration, 1)
+        job.status = "WAITING_QUOTA"
+        job.options = {"quota_auto_resume": True, "copy_likes_to_playlist": True}
+        job.resume_at = deadline
+        job.current_track_id = 2
+        job.error_message = "spotify_quota_exceeded"
+        verify_match(session.get_one(Match, 1))
+        second = session.get_one(Match, 2)
+        second.status = "ERROR"
+        second.error_message = "spotify_quota_exceeded"
+    preview = staged_preview(api)
+    assert preview["remaining"] == {"search": 1, "review": 0, "gaps": 1, "backfill": 0}
+    assert preview["destination_items"] == 3
+    payload = {"preview_token": preview["preview_token"], "staged": True}
+    spotify_playlist.outcomes = ["after"]
+
+    def interrupt(request):
+        if spotify_playlist.posts:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "60"},
+                json={"error": {"reason": "QUOTA_EXCEEDED"}},
+            )
+        return spotify_playlist.respond(request)
+
+    upstream.side_effect = interrupt
+    assert api.post(IMPORT, json=payload).status_code == 200
+    wait_for_migration(api, 1, "WAITING_QUOTA")
+    with worker.write() as session:
+        job = session.get_one(Migration, 1)
+        assert job.phase == "IMPORTING" and not job.auto_resume_pending
+        assert time() < job.resume_at < deadline
+        assert (
+            session.get_one(ImportPortion, (1, 1)).checkpoint["resume_at"] == deadline
+        )
+    assert api.post(IMPORT, json=payload).json()["revision"] == 1
+    assert api.post(MIGRATION + "/resume").status_code == 409
+    worker.close()
+    upstream.side_effect = spotify_playlist.respond
+    with TestClient(create_app()) as restarted:
+        worker = restarted.app.state.migration_worker
+        with worker.write() as session:
+            session.get_one(Migration, 1).resume_at = time() - 1
+        assert restarted.post(MIGRATION + "/resume").status_code == 202
+        wait_for_migration(restarted, 1, "WAITING_QUOTA")
+        with worker.write() as session:
+            job = session.get_one(Migration, 1)
+            assert (
+                job.phase == "MATCHING"
+                and job.resume_at == deadline
+                and job.current_track_id == 2
+            )
+            assert job.auto_resume_pending and job.confirmed_import is None
+            assert session.get_one(ImportPortion, (1, 1)).status == "COMPLETED"
+        assert (
+            restarted.patch(
+                "/api/matches/1", json={"action": "skip", "version": 0}
+            ).status_code
+            == 409
+        )
+        assert restarted.get(MIGRATION + "/progress").json()["staged_revision"] == 1
+        counts = restarted.get(MIGRATION + "/report").json()["counts"]
+        assert restarted.get(MIGRATION + "/report/export").json()["counts"] == counts
+        exported = next(
+            csv.DictReader(
+                restarted.get(MIGRATION + "/report/export?format=csv").text.splitlines()
+            )
+        )
+        assert {k: int(exported[k]) for k in counts} == counts
+        assert (
+            counts["already_present"] == 1
+            and counts["added"] == 2
+            and counts["pending"] == 2
+        )
+        with worker.write() as session:
+            second = session.get_one(Match, 2)
+            second.status = "MATCHED"
+            second.error_message = None
+            verify_match(second)
+            session.get_one(Migration, 1).resume_at = time() - 1
+        assert restarted.post(MIGRATION + "/resume").status_code == 202
+        wait_for_migration(restarted, 1, "AWAITING_REVIEW")
+        assert restarted.post(IMPORT, json=payload).json()["status"] == "COMPLETED"
+        assert restarted.get(PREVIEW).status_code == 409
+        assert len(spotify_playlist.posts) == 1
+        new = staged_preview(restarted)
+        assert new["revision"] == 2 and new["destination_items"] == 2
+        assert (
+            restarted.post(
+                IMPORT, json={"staged": True, "preview_token": new["preview_token"]}
+            ).status_code
+            == 200
+        )
+        wait_for_migration(restarted, 1, "COMPLETED")
+        assert len(spotify_playlist.created) == 1
+        assert spotify_playlist.posts == [(0, [track_uri(1)] * 2), (2, [track_uri(2)])]
+        assert spotify_playlist.library_checks == [[track_uri(1)], [track_uri(2)]]
+        assert restarted.get(MIGRATION + "/report").json()["counts"]["added"] == 3
+
+
+def test_staged_gap_not_appended_and_cancel_keeps_import(
+    api, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2])
+    api.app.state.settings.staged_import_enabled = True
+    worker = api.app.state.migration_worker
+    with worker.write() as session:
+        verify_match(session.get_one(Match, 2))
+    preview = staged_preview(api)
+    payload = {"preview_token": preview["preview_token"], "staged": True}
+    assert api.post(IMPORT, json=payload).status_code == 200
+    wait_for_migration(api, 1, "AWAITING_REVIEW")
+    with worker.write() as session:
+        verify_match(session.get_one(Match, 1))
+    draft = staged_preview(api)
+    assert draft["remaining"]["backfill"] == 1 and not draft["can_confirm"]
+    assert api.post(MIGRATION + "/cancel").status_code == 200
+    assert api.get(MIGRATION + "/report").json()["counts"]["added"] == 1
+    assert spotify_playlist.contents == [track_uri(2)]
+
+
+def test_staged_multiple_batches_and_explicit_finish(
+    api, spotify_playlist, upstream, wait_for_migration
+):
+    seed(api, list(range(1, 103)), liked_copy=True, bound=False)
+    api.app.state.settings.staged_import_enabled = True
+    with api.app.state.migration_worker.write() as session:
+        session.get_one(Migration, 1).options = {"copy_likes_to_playlist": True}
+        for match in session.scalars(select(Match).where(Match.id <= 101)):
+            verify_match(match)
+    draft = staged_preview(api)
+    assert draft["destination_items"] == 202
+    saved = []
+
+    def respond(request):
+        if request.url.path == "/v1/me/library/contains":
+            return httpx.Response(
+                200, json=[False] * len(request.url.params["uris"].split(","))
+            )
+        if request.method == "PUT":
+            saved.append(request.url.params["uris"].split(","))
+            return httpx.Response(200)
+        return spotify_playlist.respond(request)
+
+    upstream.side_effect = respond
+    assert (
+        api.post(
+            IMPORT, json={"staged": True, "preview_token": draft["preview_token"]}
+        ).status_code
+        == 200
+    )
+    wait_for_migration(api, 1, "AWAITING_REVIEW")
+    assert [len(batch) for batch in saved] == [40, 40, 21]
+    assert [len(batch) for _, batch in spotify_playlist.posts] == [100, 1]
+    assert (
+        api.patch("/api/matches/102", json={"action": "skip", "version": 0}).status_code
+        == 200
+    )
+    draft = staged_preview(api)
+    assert draft["destination_items"] == 0 and draft["can_confirm"]
+    upstream.reset_mock()
+    assert (
+        api.post(
+            IMPORT, json={"staged": True, "preview_token": draft["preview_token"]}
+        ).status_code
+        == 200
+    )
+    wait_for_migration(api, 1, "COMPLETED")
+    upstream.assert_not_called()

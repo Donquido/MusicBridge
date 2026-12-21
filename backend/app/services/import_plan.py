@@ -35,6 +35,9 @@ class PlannedPosition(BaseModel):
 
 
 class Destination(BaseModel):
+    previous_positions: list[int] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     kind: DestinationKind
     name: str
     description: str | None = None
@@ -51,6 +54,8 @@ class PlannedCollection(BaseModel):
 
 
 class ImportPlan(BaseModel):
+    revision: int = Field(default=0, exclude_if=lambda value: not value)
+    backfill: int = Field(default=0, exclude_if=lambda value: not value)
     migration_id: int
     target_connection_id: int
     target_account_id: str

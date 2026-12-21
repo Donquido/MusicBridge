@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.connections import active_connection
 from app.api.errors import ApiError
 from app.api.spotify_auth import spotify_read_session
-from app.database.models import Match, Migration, Track
+from app.database.models import ImportItem, Match, Migration, Track
 from app.matching.search import search_candidates
 from app.providers.spotify import SpotifyError
 from app.services import match_cache
@@ -118,6 +118,15 @@ def _reviewable(
     return migration
 
 
+def _check_unwritten(session: Session, job: Migration, ids: list[int]) -> None:
+    if job.options.get("staged_revision") and session.scalar(
+        select(ImportItem.id).where(
+            ImportItem.migration_id == job.id, ImportItem.match_id.in_(ids)
+        )
+    ):
+        raise ApiError(409, "match_already_imported")
+
+
 def _check_version(
     match: Match, version: int | None, *, required: bool = False
 ) -> None:
@@ -160,6 +169,7 @@ def update_match(
         with Session(request.app.state.database_engine) as session:
             match = _match(session, match_id)
             job = _reviewable(session, match.migration_id, local=True)
+            _check_unwritten(session, job, [match.id])
             offline = local_review(job)
             _check_version(match, expected, required=offline)
             expected = match.decision_version
@@ -185,6 +195,7 @@ def update_match(
     with worker.write() as session:
         match = _match(session, match_id)
         job = _reviewable(session, match.migration_id, local=True)
+        _check_unwritten(session, job, [match.id])
         _check_version(match, expected, required=local_review(job))
         track = session.get_one(Track, match.track_id)
         if isinstance(decision, SelectCandidate):
@@ -227,7 +238,9 @@ def _search_match(
 ) -> dict[str, object]:
     with Session(request.app.state.database_engine) as session:
         match = _match(session, match_id)
-        connection_id = _reviewable(session, match.migration_id).target_connection_id
+        job = _reviewable(session, match.migration_id)
+        _check_unwritten(session, job, [match.id])
+        connection_id = job.target_connection_id
         _check_version(match, version)
         started_version = match.decision_version
         source = source_track(session.get_one(Track, match.track_id))
@@ -253,6 +266,7 @@ def _search_match(
     with request.app.state.migration_worker.write() as session:
         match = _match(session, match_id)
         job = _reviewable(session, match.migration_id)
+        _check_unwritten(session, job, [match.id])
         track = session.get_one(Track, match.track_id)
         if match.decision_version != started_version and (
             version is not None or not match.manually_selected
@@ -304,6 +318,7 @@ def _selected_matches(
 ) -> list[Match]:
     job = _reviewable(session, migration_id, local=local)
     ids = list(dict.fromkeys(selection.match_ids))
+    _check_unwritten(session, job, ids)
     matches = {
         match.id: match
         for match in session.scalars(

@@ -47,7 +47,7 @@ export function TrackOrderDialog({
   initial: number;
   playlists: OrderPlaylist[];
   copy: boolean;
-  setCopy: (copy: boolean) => void;
+  setCopy?: (copy: boolean) => void;
   editable: boolean;
   waitMessage: string;
   onChanged: () => void;
@@ -199,9 +199,10 @@ export function TrackOrderDialog({
             <label className="choice">
               <input
                 type="checkbox"
+                disabled={!setCopy}
                 checked={copy}
                 onChange={(e) => {
-                  setCopy(e.target.checked);
+                  setCopy?.(e.target.checked);
                   reset();
                 }}
               />

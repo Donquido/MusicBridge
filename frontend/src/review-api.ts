@@ -97,6 +97,8 @@ export interface MatchPage {
   total: number;
   migration_status: string;
   local_review?: boolean;
+  staged_enabled?: boolean;
+  staged_started?: boolean;
   resume_at?: string | null;
   items: { track: SourceTrack; match: Match | null }[];
 }
@@ -111,6 +113,13 @@ interface MatchQuery {
 }
 
 export interface ImportPreview {
+  revision?: number;
+  remaining?: {
+    search: number;
+    review: number;
+    gaps: number;
+    backfill: number;
+  };
   target_connection_id: number;
   preview_token: string;
   confirmed: boolean;
@@ -193,14 +202,15 @@ export const reviewApi = {
         versions,
       },
     ),
-  preview: (id: number, signal: AbortSignal, copy?: boolean) =>
+  preview: (id: number, signal: AbortSignal, copy?: boolean, staged = false) =>
     request<ImportPreview>(
-      `/api/migrations/${id}/preview${copy === undefined ? "" : "?copy_likes_to_playlist=" + copy}`,
+      `/api/migrations/${id}/preview${copy === undefined ? "" : "?copy_likes_to_playlist=" + copy}${staged ? (copy === undefined ? "?" : "&") + "staged=true" : ""}`,
       { signal },
     ),
-  confirm: (id: number, token: string, copy?: boolean) =>
+  confirm: (id: number, token: string, copy?: boolean, staged = false) =>
     post<ImportPreview>(`/api/migrations/${id}/import`, {
       preview_token: token,
+      ...(staged ? { staged: true } : {}),
       copy_likes_to_playlist: copy,
     }),
 };

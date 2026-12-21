@@ -20,6 +20,7 @@ from app.database.models import (
 from app.providers.spotify import PLAYLIST_ID_PATTERN
 from app.services.import_plan import ConfirmedImport, PlannedPosition, plan_collections
 from app.services.playlist_creation import REJECTED, SKIPPED, UNCERTAIN
+from app.services.staged_import import verify_decisions
 
 Outcome = Literal[
     "added", "already_present", "skipped", "not_found", "errors", "pending"
@@ -161,12 +162,28 @@ def _result(
 def build_report(
     session: Session, migration: Migration, *, for_progress: bool = False
 ) -> ImportReport:
-    saved = migration.confirmed_import
+    staged = migration.options.get("staged_revision")
+    portion_progress = (
+        staged
+        and for_progress
+        and migration.phase == "IMPORTING"
+        and migration.status != "COMPLETED"
+    )
+    saved = migration.confirmed_import if not staged or portion_progress else None
     collections = (
         ConfirmedImport.model_validate(saved).plan.collections
         if saved is not None
-        else plan_collections(session, migration, require_complete=False)
+        else plan_collections(
+            session,
+            migration,
+            copy_likes_to_playlist=bool(
+                staged and migration.options.get("copy_likes_to_playlist")
+            ),
+            require_complete=False,
+        )
     )
+    if staged and not portion_progress:
+        verify_decisions(session, migration.id, collections)
     playlists = {
         row.id: row
         for row in session.scalars(
@@ -194,6 +211,13 @@ def build_report(
         )
     }
 
+    # A later match may resolve to an already saved URI earlier in the source.
+    # Keep credit on the match that was actually written.
+    liked_matches = {
+        item.track_uri: item.match_id
+        for item in journal.values()
+        if not item.target_playlist_id
+    }
     destinations = []
     positions = []
     counts: Counter[Outcome] = Counter()
@@ -212,9 +236,24 @@ def build_report(
         for destination in collection.destinations:
             is_playlist = destination.kind == "private_playlist"
             eligible_positions = set(destination.source_positions)
+            if staged and not is_playlist and not portion_progress:
+                eligible_positions = set()
+                seen = set()
+                for pos in collection.positions:
+                    if pos.decision != "READY":
+                        continue
+                    uri = f"spotify:track:{pos.target_track_id}"
+                    if (
+                        uri not in seen
+                        and liked_matches.get(uri, pos.match_id) == pos.match_id
+                    ):
+                        eligible_positions.add(pos.source_position)
+                        seen.add(uri)
             destination_counts: Counter[Outcome] = Counter()
             for position in collection.positions:
                 eligible = position.source_position in eligible_positions
+                if portion_progress and not eligible:
+                    continue
                 entry = None
                 if eligible:
                     if is_playlist and target_id:
@@ -258,7 +297,7 @@ def build_report(
                     and target_id
                     and re.fullmatch(PLAYLIST_ID_PATTERN, target_id)
                     else None,
-                    "total_positions": len(collection.positions),
+                    "total_positions": destination_counts.total(),
                     "counts": _counts(destination_counts),
                 }
             )

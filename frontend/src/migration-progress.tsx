@@ -193,17 +193,24 @@ export function ProgressScreen({
         <>
           {(progress.status === "AWAITING_REVIEW" ||
             (progress.phase === "MATCHING" &&
-              ["PAUSED", "WAITING_QUOTA"].includes(progress.status))) && (
+              (["PAUSED", "WAITING_QUOTA"].includes(progress.status) ||
+                (progress.staged_enabled &&
+                  progress.status === "WAITING_RATE_LIMIT")))) && (
             <div className="progress-actions">
               <Button asChild>
                 <a href={reviewHref(id)}>Проверить совпадения</a>
               </Button>
             </div>
           )}
-          {hasMigrationReport(progress.status) && (
+          {(hasMigrationReport(progress.status) ||
+            !!progress.staged_revision) && (
             <div className="progress-actions">
               <Button asChild>
-                <a href={reportHref(id)}>Открыть итоги</a>
+                <a href={reportHref(id)}>
+                  {hasMigrationReport(progress.status)
+                    ? "Открыть итоги"
+                    : "Промежуточный отчёт"}
+                </a>
               </Button>
             </div>
           )}
@@ -230,23 +237,24 @@ export function ProgressScreen({
                   </Button>
                 </>
               )}
-            {cancellable.has(progress.status) && (
-              <label className="choice">
-                <input
-                  type="checkbox"
-                  disabled={Boolean(action)}
-                  checked={
-                    action === "quota"
-                      ? !progress.quota_auto_resume
-                      : (progress.quota_auto_resume ?? false)
-                  }
-                  onChange={() => void send("quota")}
-                />
-                <span>
-                  Автоматически продолжать после исчерпания квоты Spotify
-                </span>
-              </label>
-            )}
+            {cancellable.has(progress.status) &&
+              !(progress.staged_revision && progress.phase === "IMPORTING") && (
+                <label className="choice">
+                  <input
+                    type="checkbox"
+                    disabled={Boolean(action)}
+                    checked={
+                      action === "quota"
+                        ? !progress.quota_auto_resume
+                        : (progress.quota_auto_resume ?? false)
+                    }
+                    onChange={() => void send("quota")}
+                  />
+                  <span>
+                    Автоматически продолжать после исчерпания квоты Spotify
+                  </span>
+                </label>
+              )}
             <div className="progress-actions">
               {(running.has(progress.status) ||
                 waiting.has(progress.status)) && (
@@ -339,6 +347,8 @@ function quotaMessage(progress: MigrationProgress) {
     return "Квота Spotify исчерпана. Приложение само повторит операцию один раз. Вкладку можно закрыть.";
   if (!progress.resume_at)
     return "Квота Spotify исчерпана. Spotify не указал время восстановления. Продолжи вручную позже.";
+  if (progress.staged_revision && progress.phase === "IMPORTING")
+    return "Spotify ограничил запись. После ожидания продолжи порцию вручную.";
   if (progress.quota_auto_resume)
     return "Повторная попытка не сняла ограничение Spotify. После ожидания продолжи вручную.";
   return "Квота Spotify исчерпана. После ожидания продолжи вручную.";

@@ -84,7 +84,12 @@ const resolved: MatchDetail = {
 const reviewUrl = "/#migration/9/review";
 const tokens = { stale: "a".repeat(64), fresh: "b".repeat(64) };
 
-async function mockReview(page: Page, padded = false, offline = false) {
+async function mockReview(
+  page: Page,
+  padded = false,
+  offline = false,
+  staged = false,
+) {
   const rows = new Map<number, MatchDetail>(
     [first, second, resolved].map((row) => [row.id, structuredClone(row)]),
   );
@@ -105,7 +110,7 @@ async function mockReview(page: Page, padded = false, offline = false) {
   }
   let phase = offline ? "WAITING_QUOTA" : "AWAITING_REVIEW";
   if (offline) for (const row of rows.values()) row.version = 0;
-  let stale = true;
+  let stale = !staged;
   let partialSearch = false;
   const calls: {
     method: string;
@@ -284,6 +289,7 @@ async function mockReview(page: Page, padded = false, offline = false) {
           ],
           migration_status: phase,
           local_review: offline,
+          staged_enabled: staged,
           resume_at: offline ? "2027-01-01T10:00:00Z" : null,
           limit,
           offset,
@@ -370,7 +376,17 @@ async function mockReview(page: Page, padded = false, offline = false) {
       return route.fulfill({ json: { updated_match_ids: ids } });
     }
     if (pathname === "/api/migrations/9/preview" && method === "GET")
-      return route.fulfill({ json: preview() });
+      return route.fulfill({
+        json: staged
+          ? {
+              ...preview(),
+              revision: 1,
+              remaining: { search: 2, review: 1, gaps: 3, backfill: 0 },
+              can_confirm: true,
+              blockers: [],
+            }
+          : preview(),
+      });
     if (pathname === "/api/migrations/9/import" && method === "POST") {
       if (stale) {
         stale = false;
@@ -713,4 +729,24 @@ test("opens likes from the summary and requests a fresh preview for a private co
       ?.params.get("copy_likes_to_playlist"),
   ).toBe("true");
   expect(calls.some((c) => c.path.endsWith("/import"))).toBeFalsy();
+});
+
+test("confirms only the previewed portion during search quota wait", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page, false, true, true);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Перенести готовые сейчас" }).click();
+  await expect(
+    page.getByText("Останется в поиске — 2, на проверке — 1, в пропусках — 3."),
+  ).toBeVisible();
+  expect(
+    calls.find((c) => c.path.endsWith("/preview"))?.params.get("staged"),
+  ).toBe("true");
+  expect(calls.some((c) => c.method === "POST")).toBe(false);
+  await page.getByRole("button", { name: "Подтвердить порцию" }).click();
+  await expect(page.getByText("Импорт подтверждён.")).toBeVisible();
+  expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([
+    { preview_token: tokens.fresh, staged: true },
+  ]);
 });

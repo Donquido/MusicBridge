@@ -21,6 +21,7 @@ from app.database.models import (
 from app.logging_config import logger
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
+from app.services import staged_import
 from app.services.import_plan import (
     ConfirmedImport,
     OrderFilter,
@@ -193,7 +194,12 @@ def get_migration_progress(
         if not request.app.state.migration_worker.available:
             raise ApiError(503, "migration_schema_unavailable")
         response.headers["Cache-Control"] = "no-store"
-        return migration_progress(session, migration)
+        result = migration_progress(session, migration)
+        if request.app.state.settings.staged_import_enabled:
+            result["staged_enabled"] = True
+        if migration.options.get("staged_revision"):
+            result["staged_revision"] = migration.options["staged_revision"]
+        return result
 
 
 class TwoPassPreference(BaseModel):
@@ -270,6 +276,7 @@ def retry_migration(migration_id: int, request: Request) -> dict[str, object]:
 
 
 class ImportConfirmation(BaseModel):
+    staged: StrictBool = False
     preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
     copy_likes_to_playlist: bool | None = None
 
@@ -291,12 +298,24 @@ def _copy_likes(migration: Migration, requested: bool | None) -> bool:
 
 @router.get("/{migration_id}/preview")
 def preview_import(
-    migration_id: int, request: Request, copy_likes_to_playlist: bool | None = None
+    migration_id: int,
+    request: Request,
+    copy_likes_to_playlist: bool | None = None,
+    staged: bool = False,
 ) -> dict[str, object]:
     if not request.app.state.migration_worker.available:
         raise ApiError(503, "migration_schema_unavailable")
     with Session(request.app.state.database_engine) as session:
         migration = _import_migration(session, migration_id)
+        if staged:
+            if not request.app.state.settings.staged_import_enabled:
+                raise ApiError(409, "staged_import_disabled")
+            plan, connected = staged_import.draft(
+                session, migration, _copy_likes(migration, copy_likes_to_playlist)
+            )
+            return staged_import.summary(plan, migration.status, connected=connected)
+        if migration.options.get("staged_revision"):
+            raise ApiError(409, "import_already_confirmed")
         if migration.confirmed_import is not None:
             saved = ConfirmedImport.model_validate(migration.confirmed_import)
             return summarize_import(
@@ -361,15 +380,28 @@ def confirm_import(
         raise ApiError(503, "migration_schema_unavailable")
     with worker.write() as session:
         migration = _import_migration(session, migration_id)
-        saved = _confirm_plan(session, migration, confirmation)
-        queued = migration.status == "READY" and (
-            queue_liked_import(session, migration, saved.plan)
-            or queue_playlist_creation(session, migration, saved.plan)
-            or queue_playlist_filling(session, migration, saved.plan)
-        )
-        result = summarize_import(
-            saved.plan, saved.preview_token, status=migration.status, confirmed=True
-        )
+        if confirmation.staged:
+            if not request.app.state.settings.staged_import_enabled:
+                raise ApiError(409, "staged_import_disabled")
+            result, queued = staged_import.confirm(
+                session,
+                migration,
+                _copy_likes(migration, confirmation.copy_likes_to_playlist),
+                confirmation.preview_token,
+                busy=worker.executing,
+            )
+        else:
+            if migration.options.get("staged_revision"):
+                raise ApiError(409, "import_already_confirmed")
+            saved = _confirm_plan(session, migration, confirmation)
+            queued = migration.status == "READY" and (
+                queue_liked_import(session, migration, saved.plan)
+                or queue_playlist_creation(session, migration, saved.plan)
+                or queue_playlist_filling(session, migration, saved.plan)
+            )
+            result = summarize_import(
+                saved.plan, saved.preview_token, status=migration.status, confirmed=True
+            )
     if queued:
         logger.info(
             "migration_status_changed",
@@ -700,6 +732,9 @@ def get_positions(
             **extra,
             "migration_status": migration.status,
             "local_review": local_review(migration),
+            "staged_enabled": request.app.state.settings.staged_import_enabled
+            and migration.phase == "MATCHING",
+            "staged_started": bool(migration.options.get("staged_revision")),
             "resume_at": datetime.fromtimestamp(migration.resume_at, UTC)
             if migration.resume_at
             else None,

@@ -47,6 +47,8 @@ export interface SpotifyUsage {
 }
 
 export interface MigrationProgress {
+  staged_enabled?: boolean;
+  staged_revision?: number;
   search?: {
     pass_number: number;
     extended_remaining: number;
@@ -146,6 +148,9 @@ const errors: Record<string, string> = {
     "Статус задачи изменился. Обнови страницу проверки.",
   spotify_track_reference_required: "Вставь ссылку или URI трека Spotify.",
   spotify_track_unavailable: "Этот трек недоступен в Spotify.",
+  match_already_imported:
+    "Трек уже перенесён. Его нельзя изменить в этой миграции.",
+  staged_import_disabled: "Поэтапный импорт выключен.",
   import_preview_changed:
     "План изменился. Проверь обновлённую сводку перед подтверждением.",
   import_already_confirmed: "Миграция уже подтверждена.",

@@ -315,3 +315,20 @@ class MatchCache(Base):
     manual: Mapped[bool]
     candidates: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     checked_at: Mapped[datetime]
+
+
+class ImportPortion(Base):
+    __tablename__ = "import_portions"
+    __table_args__ = (UniqueConstraint("migration_id", "preview_token"),)
+
+    migration_id: Mapped[int] = mapped_column(
+        ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    preview_token: Mapped[str]
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    checkpoint: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )

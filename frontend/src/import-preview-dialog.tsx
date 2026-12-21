@@ -9,6 +9,7 @@ import { reviewApi, type ImportPreview } from "./review-api";
 import { matchLabels } from "./review-ui";
 
 const blockers: Record<string, string> = {
+  no_ready_items: "Новых проверенных треков для переноса пока нет.",
   review_required: "Проверь спорные совпадения или пропусти их.",
   matching_incomplete: "Дождись завершения поиска совпадений.",
   spotify_connection_unavailable: "Подключи аккаунт Spotify заново.",
@@ -17,12 +18,14 @@ const number = new Intl.NumberFormat("ru-RU");
 
 export function ImportPreviewDialog({
   id,
+  staged = false,
   copy,
   setCopy,
   onOrder,
   onClose,
 }: {
   id: number;
+  staged?: boolean;
   copy?: boolean;
   setCopy: (copy: boolean) => void;
   onOrder?: (playlistId: number) => void;
@@ -37,7 +40,7 @@ export function ImportPreviewDialog({
 
   useEffect(() => {
     const controller = new AbortController();
-    reviewApi.preview(id, controller.signal, copy).then(
+    reviewApi.preview(id, controller.signal, copy, staged).then(
       (result) => {
         if (!controller.signal.aborted) setPreview(result);
       },
@@ -46,7 +49,7 @@ export function ImportPreviewDialog({
       },
     );
     return () => controller.abort();
-  }, [attempt, id, copy]);
+  }, [attempt, id, copy, staged]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -69,7 +72,9 @@ export function ImportPreviewDialog({
     setSubmitting(true);
     setConfirmationError("");
     try {
-      setPreview(await reviewApi.confirm(id, preview.preview_token, copy));
+      setPreview(
+        await reviewApi.confirm(id, preview.preview_token, copy, staged),
+      );
     } catch (error) {
       setConfirmationError(asMessage(error));
       setPreview(null);
@@ -111,6 +116,26 @@ export function ImportPreviewDialog({
               ? describeConnection(account)
               : `Подключение №${preview.target_connection_id}`}
           </p>
+          {preview.remaining && (
+            <section>
+              <h3>Порция №{preview.revision}</h3>
+              <p>
+                Останется в поиске — {preview.remaining.search}, на проверке —{" "}
+                {preview.remaining.review}, в пропусках —{" "}
+                {preview.remaining.gaps}.
+              </p>
+              {preview.remaining.backfill > 0 && (
+                <p>
+                  Ждут вставки на исходное место — {preview.remaining.backfill}.
+                  В конец плейлиста они не попадут.
+                </p>
+              )}
+              <p>
+                Для следующей порции потребуется новое подтверждение. Spotify
+                может ограничить и запись.
+              </p>
+            </section>
+          )}
           <dl className="progress-counters">
             <div>
               <dt>Исходные позиции</dt>
@@ -176,7 +201,7 @@ export function ImportPreviewDialog({
                         В Liked Songs порядок задаёт Spotify. Повторы
                         сохраняются только в приватной копии.
                       </p>
-                      {!preview.confirmed && (
+                      {!preview.confirmed && (preview.revision ?? 1) === 1 && (
                         <label className="choice">
                           <input
                             type="checkbox"
@@ -229,7 +254,9 @@ export function ImportPreviewDialog({
           ) : (
             <>
               <p className="muted small">
-                Подтверждение запускает запись в указанную медиатеку Spotify.
+                {staged && preview.can_confirm && !preview.destination_items
+                  ? "Все решения приняты. Можно завершить миграцию без новых записей."
+                  : "Подтверждение запускает запись в указанную медиатеку Spotify."}
               </p>
               <div className="review-dialog-actions">
                 <Button
@@ -245,7 +272,11 @@ export function ImportPreviewDialog({
                 >
                   {submitting
                     ? "Подтверждаем…"
-                    : "Подтвердить импорт в Spotify"}
+                    : staged && preview.can_confirm
+                      ? preview.destination_items
+                        ? "Подтвердить порцию"
+                        : "Завершить миграцию"
+                      : "Подтвердить импорт в Spotify"}
                 </Button>
               </div>
             </>
