@@ -72,6 +72,9 @@ class Migration(Base):
     rate_limit_retried: Mapped[bool] = mapped_column(server_default=text("0"))
     current_track_id: Mapped[int | None]
     options: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    like_sync: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True), deferred=True
+    )
     confirmed_import: Mapped[dict[str, Any] | None] = mapped_column(
         JSON(none_as_null=True), deferred=True
     )

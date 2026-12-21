@@ -63,6 +63,17 @@ async function mockApi(page: Page, initialAccounts = accounts) {
       available = [...available, accounts[0]];
       return route.fulfill({ json: accounts[0] });
     }
+    if (pathname === "/api/migrations/like-copies")
+      return route.fulfill({
+        json: [
+          {
+            id: 7,
+            migration_id: 11,
+            name: "Мне нравится",
+            target_id: "A".repeat(22),
+          },
+        ],
+      });
     if (pathname === "/api/migrations" && method === "GET") {
       const offset = Number(searchParams.get("offset"));
       return route.fulfill({
@@ -204,7 +215,7 @@ test("previews one, many or all playlists and retries a saved draft without writ
   await page.getByRole("checkbox", { name: "Мне нравится" }).check();
   await page
     .getByRole("checkbox", {
-      name: "Дополнительно создать приватный плейлист с лайками",
+      name: "Добавить лайки в приватный плейлист",
     })
     .check();
   await expect(
@@ -298,4 +309,29 @@ test("previews history before applying and separates market contexts", async ({
   });
   await market.fill("FR");
   await expect(page.getByText(/Сохранено совпадений/)).toHaveCount(0);
+});
+
+test("restoring removed likes and reusing a private copy require explicit choices", async ({
+  page,
+}) => {
+  const calls = await mockApi(page);
+  await page.goto("/#new");
+  await page.getByRole("checkbox", { name: "Мне нравится" }).check();
+  const restore = page.getByRole("checkbox", {
+    name: /Восстановить в Spotify/,
+  });
+  await expect(restore).not.toBeChecked();
+  await page
+    .getByRole("checkbox", { name: /Добавить лайки в приватный/ })
+    .check();
+  const copy = page.getByLabel("Назначение для копии");
+  await expect(copy).toHaveValue("");
+  await copy.selectOption("7");
+  await restore.check();
+  await page.getByRole("button", { name: "Запустить поиск" }).click();
+  await expect(page.getByText("Черновик №12 сохранён.")).toBeVisible();
+  expect(
+    calls.find((c) => c.method === "POST" && c.path === "/api/migrations")
+      ?.body,
+  ).toMatchObject({ restore_removed_likes: true, reuse_likes_playlist_id: 7 });
 });

@@ -10,6 +10,7 @@ import { MatchReviewDialog } from "./match-review-dialog";
 import { migrationHref } from "./migration-status";
 import {
   reviewApi,
+  type LikeGroup,
   type MatchFilter,
   type MatchOrder,
   type MatchPage,
@@ -45,6 +46,7 @@ export function MigrationReview({
   const [page, setPage] = useState<MatchPage | null>(null);
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
+  const [group, setGroup] = useState<LikeGroup>();
   const [status, setStatus] = useState<MatchFilter>("attention");
   const [sort, setSort] = useState<MatchOrder>("source");
   const [offset, setOffset] = useState(0);
@@ -68,7 +70,14 @@ export function MigrationReview({
     reviewApi
       .tracks(
         id,
-        { status, sort, q: query, limit: pageSize, offset },
+        {
+          status,
+          sort,
+          q: query,
+          limit: pageSize,
+          offset,
+          ...(group ? { like_group: group } : {}),
+        },
         controller.signal,
       )
       .then(
@@ -91,7 +100,7 @@ export function MigrationReview({
         },
       );
     return () => controller.abort();
-  }, [id, status, sort, offset, query, revision, attempt]);
+  }, [id, status, sort, offset, query, revision, attempt, group]);
 
   const offline = Boolean(page?.local_review);
   const online = page?.migration_status === "AWAITING_REVIEW";
@@ -213,6 +222,56 @@ export function MigrationReview({
       )}
       {page && !editable && (
         <p className="muted">Решения доступны для просмотра.</p>
+      )}
+      {page?.like_summary && (
+        <section aria-label="Сравнение лайков">
+          <h2>Лайки Яндекса</h2>
+          <p className="muted small">
+            {page.like_summary.previous_id
+              ? "Последний завершённый перенос №" +
+                page.like_summary.previous_id
+              : "Первый перенос для этой пары аккаунтов"}
+          </p>
+          <div className="review-bulk">
+            {(["new", "unresolved", "transferred"] as const).map((key) => (
+              <Button
+                key={key}
+                size="sm"
+                disabled={locked}
+                aria-pressed={group === key}
+                variant={group === key ? "default" : "outline"}
+                onClick={() => {
+                  setGroup(group === key ? undefined : key);
+                  setStatus("all");
+                  setInput("");
+                  setQuery("");
+                  openPage(0);
+                }}
+              >
+                {
+                  {
+                    new: "Новые",
+                    unresolved: "Ранее не перенесены",
+                    transferred: "Уже перенесены",
+                  }[key]
+                }{" "}
+                · {page.like_summary![key]}
+              </Button>
+            ))}
+            {group && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setGroup(undefined);
+                  openPage(0);
+                }}
+              >
+                Все коллекции
+              </Button>
+            )}
+          </div>
+        </section>
       )}
       <Card className="form-card review-list">
         <div className="review-filters">
@@ -519,7 +578,11 @@ export function MigrationReview({
           initial={order}
           playlists={page.order_playlists}
           copy={copy ?? page.copy_likes_to_playlist ?? false}
-          setCopy={page.staged_started || completed ? undefined : setCopy}
+          setCopy={
+            page.staged_started || completed || page.reuse_likes_playlist_id
+              ? undefined
+              : setCopy
+          }
           editable={editable}
           waitMessage={waitMessage}
           onChanged={reload}

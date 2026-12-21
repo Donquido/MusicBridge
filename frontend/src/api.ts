@@ -99,7 +99,15 @@ export interface CachePreview {
   token: string;
 }
 
+export interface LikeCopy {
+  id: number;
+  migration_id: number;
+  name: string;
+  target_id: string;
+}
 export interface SourceSelection {
+  restore_removed_likes?: boolean;
+  reuse_likes_playlist_id?: number;
   market?: string;
   defer_extended: boolean;
   quota_auto_resume: boolean;
@@ -112,6 +120,10 @@ export interface SourceSelection {
 }
 
 const errors: Record<string, string> = {
+  like_copy_unavailable:
+    "Эта копия больше недоступна. Обнови список назначений.",
+  like_copy_conflict:
+    "Состав или порядок прежней копии расходится с текущим списком. Проверь черновик или запусти перенос с новой копией. Старый плейлист останется без изменений.",
   cache_preview_changed: "История изменилась. Проверь её ещё раз.",
   yandex_invalid_token:
     "Токен Яндекс Музыки недействителен. Получи новый токен и попробуй снова.",
@@ -226,6 +238,11 @@ export function post<T>(path: string, body?: unknown) {
 }
 
 export const api = {
+  likeCopies: (source: number, target: number, signal: AbortSignal) =>
+    request<LikeCopy[]>(
+      `/api/migrations/like-copies?source=${source}&target=${target}`,
+      { signal },
+    ),
   cacheHistory: (
     source: number,
     target: number,

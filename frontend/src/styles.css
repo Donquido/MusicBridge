@@ -1306,3 +1306,16 @@ fieldset {
     flex-wrap: wrap;
   }
 }
+
+.copy-destination {
+  display: grid;
+  gap: 6px;
+  margin-block: 12px;
+}
+.copy-destination select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px;
+}

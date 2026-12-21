@@ -143,6 +143,8 @@ def _result(
     if journal is not None:
         if journal.status in ("SAVED", "CONFIRMED_AFTER_ATTEMPT", "IMPORTED"):
             return "added", None
+        if journal.status == "REMOVED_FROM_LIBRARY":
+            return "skipped", "removed_from_library"
         if journal.status == "ALREADY_SAVED":
             return "already_present", None
         if journal.error_message or journal.status in ("ERROR", "FAILED"):
@@ -236,6 +238,8 @@ def build_report(
         for destination in collection.destinations:
             is_playlist = destination.kind == "private_playlist"
             eligible_positions = set(destination.source_positions)
+            if destination.reuse_snapshot and not portion_progress:
+                eligible_positions.update(destination.previous_positions)
             if staged and not is_playlist and not portion_progress:
                 eligible_positions = set()
                 seen = set()

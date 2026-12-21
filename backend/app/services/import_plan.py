@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.errors import ApiError
 from app.database.models import Connection, Match, Migration, Playlist, PlaylistItem
 from app.providers.spotify import PROVIDER
+from app.services import like_sync
 
 Decision = Literal[
     "READY",
@@ -35,6 +36,7 @@ class PlannedPosition(BaseModel):
 
 
 class Destination(BaseModel):
+    reuse_snapshot: str | None = Field(default=None, exclude_if=lambda v: v is None)
     target_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     desired_positions: list[int] = Field(
         default_factory=list, exclude_if=lambda value: not value
@@ -59,6 +61,7 @@ class PlannedCollection(BaseModel):
 
 
 class ImportPlan(BaseModel):
+    like_summary: dict | None = Field(default=None, exclude_if=lambda v: v is None)
     revision: int = Field(default=0, exclude_if=lambda value: not value)
     backfill: int = Field(default=0, exclude_if=lambda value: not value)
     migration_id: int
@@ -371,13 +374,16 @@ def build_import_plan(
     collections = plan_collections(
         session, migration, copy_likes_to_playlist=copy_likes_to_playlist
     )
-    return ImportPlan(
+    plan = ImportPlan(
+        like_summary=migration.options.get("like_summary"),
         migration_id=migration.id,
         target_connection_id=migration.target_connection_id,
         target_account_id=account_id,
         copy_likes_to_playlist=copy_likes_to_playlist,
         collections=collections,
-    ), connected
+    )
+    like_sync.plan_copy(session, migration, plan)
+    return plan, connected
 
 
 def summarize_import(
@@ -410,6 +416,11 @@ def summarize_import(
                         "description": destination.description,
                         "public": destination.public,
                         "item_count": len(destination.source_positions),
+                        **(
+                            {"reuse_id": destination.target_id}
+                            if destination.reuse_snapshot
+                            else {}
+                        ),
                     }
                     for destination in collection.destinations
                 ],
@@ -426,6 +437,7 @@ def summarize_import(
     ]
     return {
         "migration_id": plan.migration_id,
+        **({"like_summary": plan.like_summary} if plan.like_summary else {}),
         "status": status,
         "target_connection_id": plan.target_connection_id,
         "copy_likes_to_playlist": plan.copy_likes_to_playlist,

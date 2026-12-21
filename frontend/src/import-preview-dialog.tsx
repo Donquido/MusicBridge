@@ -116,6 +116,16 @@ export function ImportPreviewDialog({
               ? describeConnection(account)
               : `Подключение №${preview.target_connection_id}`}
           </p>
+          {preview.like_summary && (
+            <p className="small">
+              Новые лайки — {preview.like_summary.new}, ранее не перенесены —{" "}
+              {preview.like_summary.unresolved}, уже перенесены —{" "}
+              {preview.like_summary.transferred}. Проверим наличие в Spotify.{" "}
+              {preview.like_summary.restore
+                ? "Восстановим снятые лайки."
+                : "Снятые лайки не восстановим."}
+            </p>
+          )}
           {preview.remaining && (
             <section>
               <h3>Порция №{preview.revision}</h3>
@@ -202,19 +212,21 @@ export function ImportPreviewDialog({
                         В Liked Songs порядок задаёт Spotify. Повторы
                         сохраняются только в приватной копии.
                       </p>
-                      {!preview.confirmed && (preview.revision ?? 1) === 1 && (
-                        <label className="choice">
-                          <input
-                            type="checkbox"
-                            disabled={submitting}
-                            checked={collection.destinations.some(
-                              (d) => d.kind === "private_playlist",
-                            )}
-                            onChange={(e) => setCopy(e.target.checked)}
-                          />
-                          Создать приватную копию лайков в исходном порядке
-                        </label>
-                      )}
+                      {!preview.confirmed &&
+                        !collection.destinations.some((d) => d.reuse_id) &&
+                        (preview.revision ?? 1) === 1 && (
+                          <label className="choice">
+                            <input
+                              type="checkbox"
+                              disabled={submitting}
+                              checked={collection.destinations.some(
+                                (d) => d.kind === "private_playlist",
+                              )}
+                              onChange={(e) => setCopy(e.target.checked)}
+                            />
+                            Создать приватную копию лайков в исходном порядке
+                          </label>
+                        )}
                     </>
                   )}
                   <ul>
@@ -222,7 +234,9 @@ export function ImportPreviewDialog({
                       <li key={destination.kind}>
                         <span>
                           {destination.kind === "private_playlist"
-                            ? `Приватный плейлист «${destination.name}»`
+                            ? destination.reuse_id
+                              ? `Дозаполнить «${destination.name}» · ${destination.reuse_id}`
+                              : `Приватный плейлист «${destination.name}»`
                             : "Liked Songs"}
                         </span>
                         <strong>{number.format(destination.item_count)}</strong>

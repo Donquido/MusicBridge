@@ -18,8 +18,9 @@ from app.providers.spotify import (
     WriteOutcomeUnknown,
 )
 from app.services.import_plan import ImportPlan
+from app.services.like_sync import REMOVED, protected_uris
 
-FINISHED_ITEMS = ("ALREADY_SAVED", "SAVED", "CONFIRMED_AFTER_ATTEMPT")
+FINISHED_ITEMS = ("ALREADY_SAVED", "SAVED", "CONFIRMED_AFTER_ATTEMPT", REMOVED)
 
 
 @dataclass(frozen=True)
@@ -65,13 +66,19 @@ def queue_liked_import(
         is not None
     ):
         raise ApiError(409, "migration_already_active")
+    protected = (
+        set((migration.like_sync or {}).get("protected", []))
+        | protected_uris(session, migration)
+        if not migration.options.get("restore_removed_likes")
+        else set()
+    )
     session.add_all(
         ImportItem(
             migration_id=migration.id,
             match_id=match_id,
             track_uri=uri,
             batch_index=index // LIBRARY_BATCH_SIZE,
-            status="PENDING",
+            status="CHECK_ONLY" if uri in protected else "PENDING",
         )
         for index, (uri, match_id) in enumerate(items.items())
     )
@@ -143,6 +150,10 @@ def _check_presence(
             if row.initially_saved is None:
                 row.initially_saved = exists
             if not exists:
+                if row.status == "CHECK_ONLY":
+                    row.status = REMOVED
+                    row.error_message = None
+                    continue
                 missing.append(item)
                 continue
             if row.save_attempts:

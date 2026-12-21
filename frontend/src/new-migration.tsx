@@ -6,6 +6,7 @@ import {
   describeConnection,
   type CachePreview,
   type Collection,
+  type LikeCopy,
   type Connection,
 } from "./api";
 import { Notice } from "./accounts";
@@ -36,6 +37,10 @@ export function NewMigration({
   const [market, setMarket] = useState("");
   const [cacheBusy, setCacheBusy] = useState(false);
   const [autoResume, setAutoResume] = useState(false);
+  const [restore, setRestore] = useState(false);
+  const [reuse, setReuse] = useState<number>();
+  const [copies, setCopies] = useState<LikeCopy[]>([]);
+  const [copyError, setCopyError] = useState("");
   const [likeCopy, setLikeCopy] = useState(false);
   const [allPlaylists, setAll] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -57,6 +62,27 @@ export function NewMigration({
     );
     return () => controller.abort();
   }, [source, canLoadCollections, catalogAttempt]);
+
+  useEffect(() => {
+    if (!source || !target || !likeCopy) return;
+    const controller = new AbortController();
+    api.likeCopies(source.id, target.id, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setCopies(result);
+      },
+      (error) => {
+        if (!controller.signal.aborted) setCopyError(asMessage(error));
+      },
+    );
+    return () => controller.abort();
+  }, [source, target, likeCopy]);
+
+  function resetChoices() {
+    setReuse(undefined);
+    setCopies([]);
+    setCopyError("");
+    setRestore(false);
+  }
 
   if (!source || !target) {
     return (
@@ -101,6 +127,10 @@ export function NewMigration({
           quota_auto_resume: autoResume,
           defer_extended: deferExtended,
           include_likes: moveLikes,
+          ...(moveLikes && restore ? { restore_removed_likes: true } : {}),
+          ...(moveLikes && likeCopy && reuse
+            ? { reuse_likes_playlist_id: reuse }
+            : {}),
           copy_likes_to_playlist: moveLikes && likeCopy,
           all_playlists: allPlaylists && selected.length > 0,
           playlist_ids: allPlaylists
@@ -121,6 +151,7 @@ export function NewMigration({
 
   function changeSource(id: number) {
     selectSource(id);
+    resetChoices();
     setCatalog(null);
     setCatalogFailure("");
     setLikes(false);
@@ -159,6 +190,7 @@ export function NewMigration({
                 value={target.id}
                 onChange={(e) => {
                   selectTarget(Number(e.target.value));
+                  resetChoices();
                   setMarket("");
                 }}
               >
@@ -234,23 +266,63 @@ export function NewMigration({
                       checked={includeLikes}
                       onChange={(event) => {
                         setLikes(event.target.checked);
-                        if (!event.target.checked) setLikeCopy(false);
+                        if (!event.target.checked) {
+                          setLikeCopy(false);
+                          resetChoices();
+                        }
                       }}
                     />
                     <Heart size={17} aria-hidden />
                     <span>{likes.title}</span>
                   </label>
                   {moveLikes && (
-                    <label className="choice secondary-choice">
-                      <input
-                        type="checkbox"
-                        checked={likeCopy}
-                        onChange={(event) => setLikeCopy(event.target.checked)}
-                      />
-                      <span>
-                        Дополнительно создать приватный плейлист с лайками
-                      </span>
-                    </label>
+                    <>
+                      <p className="small muted">
+                        Сравним свежие лайки с историей этих аккаунтов. Уже
+                        перенесённые треки проверим в Spotify. Удалять треки не
+                        будем.
+                      </p>
+                      <label className="choice secondary-choice">
+                        <input
+                          type="checkbox"
+                          checked={restore}
+                          onChange={(event) => setRestore(event.target.checked)}
+                        />
+                        Восстановить в Spotify ранее перенесённые лайки, которые
+                        я снял
+                      </label>
+                      <label className="choice secondary-choice">
+                        <input
+                          type="checkbox"
+                          checked={likeCopy}
+                          onChange={(event) => {
+                            setLikeCopy(event.target.checked);
+                            setReuse(undefined);
+                          }}
+                        />
+                        <span>Добавить лайки в приватный плейлист</span>
+                      </label>
+                      {likeCopy && copyError && <Notice message={copyError} />}
+                      {likeCopy && copies.length > 0 && (
+                        <label className="copy-destination">
+                          Назначение для копии
+                          <select
+                            value={reuse ?? ""}
+                            onChange={(e) =>
+                              setReuse(Number(e.target.value) || undefined)
+                            }
+                          >
+                            <option value="">Создать новый плейлист</option>
+                            {copies.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                Дозаполнить «{c.name}» · миграция №
+                                {c.migration_id} · {c.target_id}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -325,7 +397,13 @@ export function NewMigration({
             <div>
               <strong>{likes?.title}</strong>
               <p className="muted small">
-                В Liked Songs{likeCopy ? " и приватный плейлист" : ""}
+                В Liked Songs
+                {likeCopy
+                  ? reuse
+                    ? " и выбранную копию"
+                    : " и приватный плейлист"
+                  : ""}
+                {restore && " · С восстановлением снятых лайков"}
               </p>
             </div>
           </div>

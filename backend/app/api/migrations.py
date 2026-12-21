@@ -22,7 +22,7 @@ from app.database.models import (
 from app.logging_config import logger
 from app.matching.scorer import MatchStatus
 from app.providers import spotify, yandex
-from app.services import playlist_order, staged_import
+from app.services import like_sync, playlist_order, staged_import
 from app.services.import_plan import (
     ConfirmedImport,
     OrderFilter,
@@ -58,6 +58,8 @@ class SourceSelection(BaseModel):
     defer_extended: StrictBool = False
     market: str = Field(default="", pattern=r"^([A-Z]{2})?$")
     include_likes: bool = False
+    restore_removed_likes: StrictBool = False
+    reuse_likes_playlist_id: int | None = Field(default=None, gt=0)
     copy_likes_to_playlist: bool = False
     all_playlists: bool = False
     playlist_ids: list[Annotated[str, Field(pattern=r"^[0-9]+$")]] = Field(
@@ -66,6 +68,10 @@ class SourceSelection(BaseModel):
 
     @model_validator(mode="after")
     def validate_selection(self) -> Self:
+        if self.reuse_likes_playlist_id and not self.copy_likes_to_playlist:
+            raise ValueError("Select private copy before reusing a playlist")
+        if self.restore_removed_likes and not self.include_likes:
+            raise ValueError("Select liked tracks before restoring")
         if self.copy_likes_to_playlist and not self.include_likes:
             raise ValueError("Select liked tracks before requesting a playlist copy")
         if self.all_playlists and self.playlist_ids:
@@ -139,6 +145,14 @@ def _snapshot(session: Session, migration: Migration) -> dict[str, object]:
     }
 
 
+@router.get("/like-copies")
+def like_copies(source: int, target: int, request: Request) -> list[dict]:
+    with Session(request.app.state.database_engine) as session:
+        active_connection(session, source)
+        active_connection(session, target)
+        return like_sync.copies(session, source, target)
+
+
 @router.post("", status_code=201)
 def create_migration(choice: SourceSelection, request: Request) -> dict[str, object]:
     worker = request.app.state.migration_worker
@@ -149,6 +163,10 @@ def create_migration(choice: SourceSelection, request: Request) -> dict[str, obj
         target = active_connection(session, choice.target_connection_id)
         if source.provider != yandex.PROVIDER or target.provider != spotify.PROVIDER:
             raise ApiError(400, "migration_provider_pair_required")
+        if choice.reuse_likes_playlist_id:
+            like_sync.selected_copy(
+                session, source.id, target.id, choice.reuse_likes_playlist_id
+            )
         migration = Migration(
             source_connection_id=choice.source_connection_id,
             target_connection_id=choice.target_connection_id,
@@ -198,6 +216,8 @@ def get_migration_progress(
         result = migration_progress(session, migration)
         if request.app.state.settings.staged_import_enabled:
             result["staged_enabled"] = True
+        if migration.options.get("like_summary"):
+            result["like_summary"] = migration.options["like_summary"]
         if migration.options.get("staged_revision"):
             revision = migration.options["staged_revision"]
             result["staged_revision"] = revision
@@ -213,6 +233,18 @@ def get_migration_progress(
                             "target_id": playlist.target_playlist_id,
                         }
                         break
+        elif (
+            migration.error_message == "spotify_playlist_content_conflict"
+            and migration.like_sync
+        ):
+            diff = migration.like_sync.get("insertion", {}).get("conflict")
+            if diff:
+                playlist = session.get_one(Playlist, diff["playlist_id"])
+                result["playlist_conflict"] = {
+                    **diff,
+                    "name": playlist.name,
+                    "target_id": playlist.target_playlist_id,
+                }
         return result
 
 
@@ -380,6 +412,7 @@ def _confirm_plan(
     if not draft["can_confirm"]:
         raise ApiError(409, "import_plan_blocked")
     saved = ConfirmedImport(preview_token=token, plan=plan)
+    like_sync.bind_copy(session, migration, plan)
     migration.confirmed_import = saved.model_dump(mode="json")
     migration.status = "READY"
     return saved
@@ -631,6 +664,7 @@ def get_positions(
     status: TrackFilter | None = None,
     sort: TrackOrder = "source",
     after_track_id: Annotated[int | None, Query(gt=0)] = None,
+    like_group: Literal["new", "unresolved", "transferred"] | None = None,
     order_view: OrderView | None = None,
     order_filter: OrderFilter = "all",
     copy_likes_to_playlist: bool | None = None,
@@ -668,6 +702,15 @@ def get_positions(
         if migration is None:
             raise ApiError(404, "migration_not_found")
         extra = {}
+        if migration.options.get("like_summary"):
+            extra["like_summary"] = migration.options["like_summary"]
+            extra["reuse_likes_playlist_id"] = migration.options.get(
+                "reuse_likes_playlist_id"
+            )
+        if like_group:
+            if playlist_id is not None or not migration.like_sync:
+                raise ApiError(400, "invalid_order_query")
+            rows = rows.where(Track.id.in_(migration.like_sync["groups"][like_group]))
         positions = {}
         if order_view:
             if (

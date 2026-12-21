@@ -986,3 +986,251 @@ def test_full_manual_order_changes_only_private_copy(
     assert spotify_playlist.contents == [track_uri(i) for i in [1, 2, 3, 1]]
     assert spotify_playlist.library_checks == [[track_uri(i) for i in [1, 2, 3]]]
     assert get_order(api)["ordered"]
+
+
+def fresh_likes(api, monkeypatch, wait_for_migration, tracks, **options):
+    from yandex_music import Track as YandexTrack
+
+    from app.providers import yandex
+
+    monkeypatch.setattr(
+        yandex,
+        "read_source_collection",
+        lambda token, user, collection: yandex.SourceCollection(
+            collection,
+            [yandex.SourceEntry(str(n), None, None, True, None) for n in tracks],
+        ),
+    )
+    monkeypatch.setattr(
+        yandex,
+        "read_source_tracks",
+        lambda token, ids: {
+            i: YandexTrack(id=i, title=f"Track {i}", available=True) for i in ids
+        },
+    )
+    result = api.post(
+        "/api/migrations",
+        json={
+            "source_connection_id": 1,
+            "target_connection_id": 2,
+            "include_likes": True,
+            **options,
+        },
+    )
+    assert result.status_code == 201, result.text
+    mid = result.json()["id"]
+    url = f"/api/migrations/{mid}"
+    assert api.post(url + "/start").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    return url
+
+
+def import_fresh(api, url, wait_for_migration, status="COMPLETED"):
+    draft = api.get(url + "/preview")
+    assert draft.status_code == 200 and draft.json()["can_confirm"], draft.text
+    result = api.post(
+        url + "/import", json={"preview_token": draft.json()["preview_token"]}
+    )
+    assert result.is_success, result.text
+    wait_for_migration(api, int(url.split("/")[-1]), status)
+
+
+def test_incremental_likes_no_restore_without_opt_in(
+    api, monkeypatch, upstream, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2], liked_copy=True, bound=False)
+    assert api.post(IMPORT, json=confirmation(api)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    writes = []
+
+    def respond(request):
+        uris = request.url.params["uris"].split(",")
+        if request.method == "GET":
+            return httpx.Response(200, json=[u != track_uri(1) for u in uris])
+        assert request.method == "PUT"
+        writes.extend(uris)
+        return httpx.Response(200)
+
+    upstream.side_effect = respond
+    for restore in [False, False, True]:
+        url = fresh_likes(
+            api, monkeypatch, wait_for_migration, [1, 2], restore_removed_likes=restore
+        )
+        summary = api.get(url + "/preview").json()["like_summary"]
+        assert summary["transferred"] == 2 and summary["new"] == 0
+        import_fresh(api, url, wait_for_migration)
+        assert writes == ([track_uri(1)] if restore else [])
+        assert api.get(url + "/report").json()["counts"]["skipped"] == int(not restore)
+
+
+def test_incremental_likes_hundred_new_and_previous_gap(
+    api, monkeypatch, upstream, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, None, 3], liked_copy=True, bound=False)
+    assert api.post(IMPORT, json=confirmation(api)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+
+    def matching(engine, reader, mid, **kwargs):
+        with api.app.state.migration_worker.write() as session:
+            assert [
+                m.track_id
+                for m in session.scalars(select(Match).where(Match.migration_id == mid))
+            ] == [1, 2]
+            for i in range(4, 104):
+                session.add(
+                    Match(
+                        migration_id=mid,
+                        track_id=i,
+                        status="MATCHED",
+                        target_track_id=f"{i:022d}",
+                    )
+                )
+        return True
+
+    monkeypatch.setattr("app.services.migration_worker.run_matching", matching)
+    url = fresh_likes(api, monkeypatch, wait_for_migration, [1, 2, *range(4, 104)])
+    for group, total in [("new", 100), ("unresolved", 1), ("transferred", 1)]:
+        response = api.get(
+            url + "/tracks", params={"status": "all", "like_group": group}
+        ).json()
+        assert response["total"] == response["like_summary"][group] == total
+    saved = set()
+
+    def respond(request):
+        uris = request.url.params["uris"].split(",")
+        if request.method == "GET":
+            return httpx.Response(
+                200, json=[u in saved or u == track_uri(1) for u in uris]
+            )
+        assert (
+            request.method == "PUT" and len(uris) <= 40 and not saved.intersection(uris)
+        )
+        saved.update(uris)
+        if len(saved) < 40:
+            raise httpx.ReadTimeout("Lost acknowledgement")
+        return httpx.Response(200)
+
+    upstream.side_effect = respond
+    import_fresh(api, url, wait_for_migration)
+    assert saved == {track_uri(i) for i in range(4, 104)}
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_incremental_private_copy(
+    api, monkeypatch, upstream, spotify_playlist, wait_for_migration, conflict
+):
+    seed(api, [1, 2], liked_copy=True, bound=False)
+    assert api.post(IMPORT, json=confirmation(api, copy=True)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    copies = api.get("/api/migrations/like-copies?source=1&target=2").json()
+    assert copies[0]["id"] == 1
+    mock_reorder(upstream, spotify_playlist)
+
+    def matching(engine, reader, mid, **kwargs):
+        with api.app.state.migration_worker.write() as session:
+            session.add(
+                Match(
+                    migration_id=mid,
+                    track_id=3,
+                    status="MATCHED",
+                    target_track_id=f"{3:022d}",
+                )
+            )
+        return True
+
+    monkeypatch.setattr("app.services.migration_worker.run_matching", matching)
+    url = fresh_likes(
+        api,
+        monkeypatch,
+        wait_for_migration,
+        [1, 3, 2],
+        copy_likes_to_playlist=True,
+        reuse_likes_playlist_id=1,
+    )
+    if conflict:
+        spotify_playlist.contents.reverse()
+        spotify_playlist.version += 1
+    import_fresh(api, url, wait_for_migration, "FAILED" if conflict else "COMPLETED")
+    assert len(spotify_playlist.created) == 1
+    if conflict:
+        assert len(spotify_playlist.posts) == 1
+        assert api.get(url + "/progress").json()["playlist_conflict"]["position"] == 1
+    else:
+        assert spotify_playlist.contents == [track_uri(i) for i in [1, 3, 2]]
+        assert spotify_playlist.posts[-1] == (1, [track_uri(3)])
+
+
+def test_incremental_history_ignores_failed_and_other_accounts(
+    api, monkeypatch, spotify_playlist, wait_for_migration
+):
+    seed(api, [1, 2], liked_copy=True, bound=False)
+    assert api.post(IMPORT, json=confirmation(api, copy=True)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    with api.app.state.migration_worker.write() as session:
+        create_connection(
+            session, provider="yandex", external_user_id="other", credentials=b"mock"
+        )
+        session.flush()
+        session.add(
+            Migration(
+                id=2, source_connection_id=1, target_connection_id=2, status="FAILED"
+            )
+        )
+        session.flush()
+        session.add(
+            Playlist(
+                migration_id=2,
+                source_playlist_id="liked_tracks",
+                name="Failed",
+                status="FETCHED",
+            )
+        )
+    assert api.get("/api/migrations/like-copies?source=3&target=2").json() == []
+    assert (
+        api.post(
+            "/api/migrations",
+            json={
+                "source_connection_id": 3,
+                "target_connection_id": 2,
+                "include_likes": True,
+                "copy_likes_to_playlist": True,
+                "reuse_likes_playlist_id": 1,
+            },
+        ).status_code
+        == 409
+    )
+    url = fresh_likes(api, monkeypatch, wait_for_migration, [2])
+    assert api.get(url + "/preview").json()["like_summary"]["previous_id"] == 1
+    import_fresh(api, url, wait_for_migration)
+    assert spotify_playlist.contents == [track_uri(1), track_uri(2)]
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_incremental_copy_unchanged(
+    api, monkeypatch, upstream, spotify_playlist, wait_for_migration, staged
+):
+    seed(api, [1, 2], liked_copy=True, bound=False)
+    with api.app.state.migration_worker.write() as session:
+        for record in session.scalars(select(Match)):
+            verify_match(record)
+    assert api.post(IMPORT, json=confirmation(api, copy=True)).is_success
+    wait_for_migration(api, 1, "COMPLETED")
+    mock_reorder(upstream, spotify_playlist)
+    url = fresh_likes(
+        api,
+        monkeypatch,
+        wait_for_migration,
+        [1, 2],
+        copy_likes_to_playlist=True,
+        reuse_likes_playlist_id=1,
+    )
+    api.app.state.settings.staged_import_enabled = True
+    draft = api.get(url + "/preview", params={"staged": staged}).json()
+    assert draft["collections"][0]["destinations"][1]["item_count"] == 0
+    assert api.post(
+        url + "/import",
+        json={"staged": staged, "preview_token": draft["preview_token"]},
+    ).is_success
+    wait_for_migration(api, 2, "COMPLETED")
+    assert len(spotify_playlist.created) == len(spotify_playlist.posts) == 1
+    assert api.get(url + "/report").json()["counts"]["already_present"] == 4

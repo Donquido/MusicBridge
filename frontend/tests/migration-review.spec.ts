@@ -900,3 +900,48 @@ test("completed playlist shows a separate range confirmation tied to its snapsho
     },
   ]);
 });
+
+test("filters the fresh likes snapshot independently of match status", async ({
+  page,
+}) => {
+  await mockReview(page);
+  const groups: string[] = [];
+  await page.route("**/api/migrations/9/tracks?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const group = params.get("like_group");
+    if (group) groups.push(group);
+    const match = group === "transferred" ? resolved : second;
+    await route.fulfill({
+      json: {
+        migration_status: "AWAITING_REVIEW",
+        like_summary: {
+          previous_id: 7,
+          new: 100,
+          unresolved: 1,
+          transferred: 2,
+          restore: false,
+        },
+        items: [{ track: match.track, match }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      },
+    });
+  });
+  await page.goto(reviewUrl);
+  const section = page.getByRole("region", { name: "Сравнение лайков" });
+  await expect(
+    section.getByText("Последний завершённый перенос №7"),
+  ).toBeVisible();
+  for (const name of [
+    "Новые · 100",
+    "Ранее не перенесены · 1",
+    "Уже перенесены · 2",
+  ]) {
+    await section.getByRole("button", { name }).click();
+    await expect(section.getByRole("button", { name })).toBeEnabled();
+  }
+  await expect(page.getByRole("table")).toContainText("Готовый трек");
+  await expect(page.getByLabel("Статус")).toHaveValue("all");
+  expect(groups).toEqual(["new", "unresolved", "transferred"]);
+});

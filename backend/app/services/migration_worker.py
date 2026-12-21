@@ -29,7 +29,7 @@ from app.database.queries import read_credentials
 from app.logging_config import logger
 from app.matching.search import SearchReader
 from app.providers import spotify, yandex
-from app.services import match_cache, staged_import
+from app.services import like_sync, match_cache, staged_import
 from app.services.import_plan import ConfirmedImport
 from app.services.liked_import import run_liked_import
 from app.services.matching import (
@@ -115,6 +115,8 @@ class MigrationWorker:
             }:
                 return
             columns = schema.get_columns("migrations")
+            if "like_sync" not in {c["name"] for c in columns}:
+                return
             import_columns = schema.get_columns("import_items")
             playlist_columns = schema.get_columns("playlists")
             if "order_draft" not in {c["name"] for c in playlist_columns}:
@@ -546,6 +548,8 @@ class MigrationWorker:
         with self.write() as session:
             migration = session.get_one(Migration, migration_id)
             if migration.status == old and not self._stop.is_set():
+                if old == "FETCHING" and new == "MATCHING":
+                    like_sync.compare(session, migration)
                 if new == "AWAITING_REVIEW":
                     # A pause and immediate resume may have queued a link while a page was in flight.
                     if session.scalar(

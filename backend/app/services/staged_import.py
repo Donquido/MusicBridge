@@ -14,6 +14,7 @@ from app.services.import_plan import (
     preview_token,
     summarize_import,
 )
+from app.services.like_sync import bind_copy
 from app.services.liked_import import queue_liked_import
 from app.services.match_cache import selected
 from app.services.matching import WAIT_STATES
@@ -94,7 +95,9 @@ def draft(session: Session, job: Migration, copy: bool) -> tuple[ImportPlan, boo
                         dest.source_positions.append(index)
                         seen.add(uri)
             elif playlist.creation_status != SKIPPED:
-                prefix = previous.get(playlist.target_playlist_id, [])
+                prefix = previous.get(
+                    playlist.target_playlist_id, dest.previous_positions
+                )
                 dest.previous_positions = prefix
                 existing = set(prefix)
                 order = ordered_positions(
@@ -108,7 +111,7 @@ def draft(session: Session, job: Migration, copy: bool) -> tuple[ImportPlan, boo
                 ).get("pending"):
                     raise ApiError(409, "playlist_order_unapplied")
                 if prefix:
-                    dest.target_id = playlist.target_playlist_id
+                    dest.target_id = playlist.target_playlist_id or dest.target_id
                     dest.desired_positions = [
                         i for i in order if i in existing or i in ready
                     ]
@@ -116,7 +119,7 @@ def draft(session: Session, job: Migration, copy: bool) -> tuple[ImportPlan, boo
                         dest.desired_positions.index(prefix[-1]) + 1 - len(prefix)
                     )
         collection.destinations = [
-            d for d in collection.destinations if d.source_positions
+            d for d in collection.destinations if d.source_positions or d.reuse_snapshot
         ]
     return plan, connected
 
@@ -210,6 +213,7 @@ def confirm(
         if any(d.kind == "private_playlist" for d in collection.destinations):
             session.get_one(Playlist, collection.playlist_id).filled_at = None
     session.flush()
+    bind_copy(session, job, plan)
     queue_liked_import(session, job, plan)
     job.status = job.phase = "IMPORTING"
     data.update(confirmed=True, can_confirm=False, status=job.status)

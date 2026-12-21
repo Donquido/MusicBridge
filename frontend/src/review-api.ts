@@ -103,7 +103,14 @@ export interface OrderPage {
     match: Match | null;
   }[];
 }
+export type LikeGroup = "new" | "unresolved" | "transferred";
+export type LikeSummary = Record<LikeGroup, number> & {
+  previous_id: number | null;
+  restore: boolean;
+};
 export interface MatchPage {
+  like_summary?: LikeSummary;
+  reuse_likes_playlist_id?: number;
   order_playlists?: OrderPlaylist[];
   copy_likes_to_playlist?: boolean;
   offset: number;
@@ -118,6 +125,7 @@ export interface MatchPage {
 }
 
 interface MatchQuery {
+  like_group?: LikeGroup;
   status: MatchFilter;
   sort?: MatchOrder;
   q?: string;
@@ -127,6 +135,7 @@ interface MatchQuery {
 }
 
 export interface ImportPreview {
+  like_summary?: LikeSummary;
   revision?: number;
   remaining?: {
     search: number;
@@ -152,6 +161,7 @@ export interface ImportPreview {
       kind: "liked_songs" | "private_playlist";
       name: string;
       item_count: number;
+      reuse_id?: string;
     }[];
   }[];
 }

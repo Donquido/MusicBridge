@@ -23,7 +23,7 @@ from app.services.import_plan import Destination, ImportPlan, PlannedCollection
 from app.services.playlist_creation import CREATED, SKIPPED, private_destinations
 
 CONTENT_CONFLICT = "spotify_playlist_content_conflict"
-FINISHED_BATCH = ("SAVED", "CONFIRMED_AFTER_ATTEMPT")
+FINISHED_BATCH = ("SAVED", "CONFIRMED_AFTER_ATTEMPT", "ALREADY_SAVED")
 
 
 @dataclass(frozen=True)
@@ -127,7 +127,7 @@ def _initialize_targets(session: Session, plan: ImportPlan) -> list[PlaylistTarg
                 update={"source_positions": prefix + destination.source_positions}
             ),
         )
-        if destination.desired_positions:
+        if destination.desired_positions or destination.reuse_snapshot:
             if target_id != destination.target_id or not row.fill_snapshot_id:
                 raise ApiError(409, "playlist_destination_not_confirmed")
             _prepare_insertions(session, plan, destination, planned)
@@ -413,7 +413,10 @@ def run_playlist_filling(
         if reader.account_id != plan.target_account_id:
             raise ReauthorizationRequired
         for target in targets:
-            fill = _insert_missing if target.revision else _fill_playlist
+            reuse = private_destinations(plan)[target.id].reuse_snapshot
+            if reuse:
+                reader.verify_private_playlist(target.spotify_id)
+            fill = _insert_missing if target.revision or reuse else _fill_playlist
             if not fill(
                 engine, reader, plan.migration_id, target, can_run=can_run, write=write
             ):
@@ -473,6 +476,10 @@ def _prepare_insertions(
 def _checkpoint(
     session: Session, mid: int, target: PlaylistTarget, state: dict
 ) -> None:
+    if not target.revision:
+        job = session.get_one(Migration, mid)
+        job.like_sync = {**(job.like_sync or {}), "insertion": state}
+        return
     portion = session.get_one(ImportPortion, (mid, target.revision))
     portion.insertions = {**(portion.insertions or {}), str(target.id): state}
 
@@ -532,8 +539,13 @@ def _insert_missing(
 ) -> bool:
     with Session(engine) as session:
         snapshot = session.get_one(Playlist, target.id).fill_snapshot_id
-        portion = session.get_one(ImportPortion, (migration_id, target.revision))
-        state = (portion.insertions or {}).get(str(target.id), {})
+        if target.revision:
+            portion = session.get_one(ImportPortion, (migration_id, target.revision))
+            state = (portion.insertions or {}).get(str(target.id), {})
+        else:
+            state = (session.get_one(Migration, migration_id).like_sync or {}).get(
+                "insertion", {}
+            )
         rows = session.scalars(
             select(ImportItem)
             .where(*playlist_items_for(migration_id, target.spotify_id))
