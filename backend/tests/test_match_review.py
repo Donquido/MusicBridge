@@ -574,6 +574,12 @@ def test_reference_and_decisions_survive_restart_and_quota(
     api.app.state.migration_worker.close()
     with TestClient(create_app()) as restarted:
         assert restarted.get(path).json() == pending
+        stale = restarted.patch(path, json={"action": "skip", "version": 0})
+        assert (
+            stale.status_code == 409
+            and stale.json()["error"]["code"] == "match_version_conflict"
+        )
+        assert restarted.get(path).json() == pending
         assert restarted.get("/api/migrations/1").json()["remaining"] == 1
         upstream.assert_not_called()
         upstream.side_effect = [

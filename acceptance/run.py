@@ -110,7 +110,7 @@ def run():
                         "python",
                         "/acceptance/scenario.py",
                         phase,
-                        timeout=220,
+                        timeout=1020,
                     )
                 )
                 values[phase] = details

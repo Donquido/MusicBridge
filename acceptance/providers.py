@@ -162,6 +162,7 @@ class Spotify:
                 },
             )
         assert host == "api.spotify.com"
+        log("spotify_request", method, path)
         auth = request.headers["Authorization"]
         assert auth in {
             f"Bearer {secret('access')}",

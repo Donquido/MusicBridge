@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -31,6 +32,7 @@ from app.main import create_app
 from app.providers import spotify, yandex
 from app.services.source_snapshot import _apply_metadata
 from quality.audit import compare
+from quality.rehearse import rehearse
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 ISRC = "USAAA0600001"
@@ -887,7 +889,9 @@ def test_old_attempts_are_frozen_separately_from_new_searches(
     assert updated["distribution"] == {"1": 1}
 
 
-def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Mock):
+def test_usage_upgrade_preserves_waiting_snapshot(
+    api: TestClient, upstream: Mock, tmp_path: Path
+):
     """Synthetic 0008 checkpoint with the same counts as the paused migration."""
     mid, _ = snapshot(api, *(source_track(str(n)) for n in range(2113)))
     config = Config(str(ALEMBIC_INI))
@@ -928,8 +932,31 @@ def test_usage_upgrade_preserves_waiting_snapshot(api: TestClient, upstream: Moc
                         else None,
                     }
                 )
+        rows[0]["manually_selected"] = True
+        rows[0]["candidates"] = [wire("chosen")]
         session.execute(old_matches.insert(), rows)
+        session.execute(
+            old_matches.update()
+            .where(old_matches.c.track_id == 1)
+            .values(target_track_id="chosen")
+        )
+    backup = tmp_path / "checkpoint.db"
+    with engine.connect() as conn:
+        destination = sqlite3.connect(backup)
+        try:
+            conn.connection.driver_connection.backup(destination)
+        finally:
+            destination.close()
+    original = backup.read_bytes()
+    assert rehearse(backup) == ("0008", "0016")
+    assert backup.read_bytes() == original
     command.upgrade(config, "head")
+    with Session(engine) as session:
+        choice = session.scalar(select(Match).filter_by(track_id=1))
+        assert choice.manually_selected and choice.target_track_id == "chosen"
+        assert choice.candidates == [wire("chosen")] and choice.decision_version == 0
+        assert session.get_one(Migration, mid).current_track_id == 988
+    assert api.post(f"/api/migrations/{mid}/resume").status_code == 409
     path = f"/api/migrations/{mid}/progress"
     data = api.get(path).json()
     assert data["status"] == "WAITING_QUOTA" and data["phase"] == "MATCHING"

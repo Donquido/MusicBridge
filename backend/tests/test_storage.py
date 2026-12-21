@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.database.credentials import CredentialError
 from app.database.engine import create_database_engine
 from app.database.queries import create_connection, get_connection, read_credentials
+from quality.rehearse import rehearse
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 TOKEN = b"private-test-credential-musicbridge"
@@ -223,3 +224,11 @@ def test_connection_identity_is_unique_per_provider(
         account = get_connection(session, "first", "123")
         assert account is not None
         assert read_credentials(account) == TOKEN
+
+
+def test_rehearsal_refuses_database_with_wal(tmp_path: Path) -> None:
+    snapshot = tmp_path / "live.db"
+    snapshot.touch()
+    (tmp_path / "live.db-wal").touch()
+    with pytest.raises(ValueError, match="closed standalone"):
+        rehearse(snapshot)

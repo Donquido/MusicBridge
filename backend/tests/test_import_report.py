@@ -548,3 +548,28 @@ def test_cleanup_scope_counts_linked_history_without_changing_stored_data(
     }
     assert api.get("/api/data", params={"connection_id": 2}).status_code == 404
     upstream.assert_not_called()
+
+
+def test_mvp_journal_survives_upgrade_without_replaying_writes(api, upstream):
+    # Recreate the legacy columns on this synthetic fixture with the worker stopped.
+    api.app.state.migration_worker.close()
+    config = Config(str(ALEMBIC_INI))
+    command.downgrade(config, "0008")
+    command.upgrade(config, "head")
+    with TestClient(create_app()) as restarted:
+        report = restarted.get(REPORT).json()
+        rows = report["positions"]["items"]
+        assert report["status"] == "FAILED"
+        assert report["counts"]["added"] == 3
+        assert any(row["journal_status"] == "IN_FLIGHT" for row in rows)
+        assert any(row["journal_status"] == "CONFIRMED_AFTER_ATTEMPT" for row in rows)
+        assert sorted(
+            row["target_position"]
+            for row in rows
+            if row["journal_status"] == "SAVED" and row["target_position"] is not None
+        ) == [0, 1]
+        assert (
+            restarted.get(EXPORT, params={"format": "json"}).json()["counts"]
+            == report["counts"]
+        )
+    upstream.assert_not_called()

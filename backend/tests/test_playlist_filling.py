@@ -341,6 +341,12 @@ def test_restart_after_sent_batch_reconciles_before_sending_the_remaining_positi
         wait_for_migration(restarted, 1, "COMPLETED")
         assert spotify_playlist.posts == [(100, [track_uri(101)])]
         assert spotify_playlist.read_offsets == [0, 50, 0, 50, 100]
+        requests = upstream.call_count
+        report = restarted.get(f"{MIGRATION}/report?limit=1").json()
+        assert report["counts"]["added"] == report["destination_positions"] == 101
+        exported = restarted.get(f"{MIGRATION}/report/export?format=json").json()
+        assert exported["counts"] == report["counts"]
+        assert upstream.call_count == requests
         assert journal(restarted)["counts"] == {
             "CONFIRMED_AFTER_ATTEMPT": 100,
             "SAVED": 1,

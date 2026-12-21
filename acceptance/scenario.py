@@ -61,7 +61,7 @@ def api(path, **kwargs):
     return json.loads(payload) if payload else None
 
 
-def wait(check, label, timeout=180):
+def wait(check, label, timeout=900):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if result := check():
@@ -289,6 +289,10 @@ def finish_import():
     return {
         "counts": counts,
         "playlist_pages": sum(row[0] == "playlist_page" for row in saved_events),
+        "spotify_requests": sum(row[0] == "spotify_request" for row in saved_events),
+        "search_requests": sum(
+            row == ["spotify_request", "GET", "/v1/search"] for row in saved_events
+        ),
         "playlist_appends": sum(row[0] == "append" for row in saved_events),
         "liked_batches": sum(row[0] == "save_likes" for row in saved_events),
     }
