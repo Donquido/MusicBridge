@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException
 
 from app.api.connections import router as connections_router
 from app.api.errors import ApiError
+from app.api.explicit import router as explicit_router
 from app.api.matches import router as matches_router
 from app.api.migrations import router as migrations_router
 from app.api.read_probe import router as read_probe_router
@@ -97,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(read_probe_router)
     app.include_router(migrations_router)
     app.include_router(matches_router)
+    app.include_router(explicit_router)
     app.include_router(reports_router)
 
     @app.exception_handler(HTTPException)

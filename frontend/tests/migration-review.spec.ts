@@ -945,3 +945,44 @@ test("filters the fresh likes snapshot independently of match status", async ({
   await expect(page.getByLabel("Статус")).toHaveValue("all");
   expect(groups).toEqual(["new", "unresolved", "transferred"]);
 });
+
+test("explicit review keeps legacy suggestions out of bulk approval", async ({
+  page,
+}) => {
+  await mockReview(page);
+  const row = {
+    source: "Тест",
+    target: "Тест Spotify",
+    spotify: target,
+    explicit: true,
+    score: 100,
+    album: "Альбом",
+  };
+  let body;
+  await page.route("**/migrations/9/explicit**", (route) => {
+    const applied = route.request().url().endsWith("/apply");
+    if (applied) body = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        token: "v1",
+        total: 2,
+        known: 2,
+        undo: applied ? 1 : 0,
+        rows: applied
+          ? []
+          : [
+              { ...row, id: 1, kind: "full" },
+              { ...row, id: 2, kind: "individual" },
+            ],
+      },
+    });
+  });
+  await page.goto(reviewUrl);
+  await page.getByText("Переоценка Explicit без запросов к Spotify").click();
+  await page.getByText("Выбрать полную выдачу").click();
+  await page.getByText("Подтвердить выбранные (1)").click();
+  await expect(
+    page.getByText("Отменить последнее подтверждение (1)"),
+  ).toBeVisible();
+  expect(body).toEqual({ token: "v1", ids: [1] });
+});

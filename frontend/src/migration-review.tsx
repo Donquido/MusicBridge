@@ -1,3 +1,4 @@
+import { ExplicitReview } from "./explicit-review";
 import { ArrowLeft, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { Notice } from "./accounts";
@@ -272,6 +273,16 @@ export function MigrationReview({
             )}
           </div>
         </section>
+      )}
+      {editable && !page?.staged_started && (
+        <ExplicitReview
+          key={id}
+          id={id}
+          changed={() => {
+            openPage(0);
+            reload();
+          }}
+        />
       )}
       <Card className="form-card review-list">
         <div className="review-filters">

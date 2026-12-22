@@ -949,7 +949,7 @@ def test_usage_upgrade_preserves_waiting_snapshot(
         finally:
             destination.close()
     original = backup.read_bytes()
-    assert rehearse(backup) == ("0008", "0017")
+    assert rehearse(backup) == ("0008", "0018")
     assert backup.read_bytes() == original
     command.upgrade(config, "head")
     with Session(engine) as session:
@@ -2021,3 +2021,99 @@ def test_batch_availability_is_scoped_to_migration_and_includes_repeats(
         "UNAVAILABLE": 2
     }
     assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_explicit_preview_and_undo(
+    api, upstream, monkeypatch, wait_for_migration, legacy
+):
+    mid, _ = two_pass_snapshot(api, source_track(source_metadata={}, isrc=None))
+    upstream.side_effect = lambda request: page(wire(CACHED_ID, explicit=True))
+    start_and_review(api, mid, wait_for_migration)
+    upstream.reset_mock()
+    with api.app.state.migration_worker.write() as session:
+        m = session.scalar(select(Match))
+        assert m.reasons == ["explicit_unknown"]
+        if legacy:
+            m.candidates = [
+                {k: v for k, v in c.items() if k not in ("explicit", "candidate_count")}
+                for c in m.candidates
+            ]
+        key = m.id
+    track = Mock(explicit=None, content_warning=None, isrc=None, duration_ms=185000)
+    monkeypatch.setattr(yandex, "read_source_tracks", lambda token, ids: {"11": track})
+    url = f"/api/migrations/{mid}/explicit"
+    assert api.post(url + "/refresh").json()["known"] == 0
+    track.content_warning = "explicit"
+    view = api.post(url + "/refresh").json()
+    assert view == api.get(url).json()
+    assert view["rows"][0]["kind"] == ("individual" if legacy else "full")
+    choice = {"ids": [key], "token": view["token"]}
+    if legacy:
+        assert api.post(url + "/apply", json=choice).status_code == 409
+        choice = {"individual": key, "token": view["token"]}
+    result = api.post(url + "/apply", json=choice).json()
+    assert result["undo"] == 1
+    assert api.post(url + "/refresh").json() == result
+    assert api.post(url + "/apply", json=choice).status_code == 409
+    assert api.post(url + "/undo", json={"token": result["token"]}).json()["total"] == 1
+    assert api.post(url + "/apply", json=choice).status_code == 409
+    with Session(api.app.state.database_engine) as session:
+        assert session.scalar(select(Track)).source_metadata == {}
+        assert session.get_one(Match, key).reasons == ["explicit_unknown"]
+    upstream.assert_not_called()
+
+
+def test_explicit_batches_conflicts_and_protected_rows(api, monkeypatch):
+    mid, _ = snapshot(
+        api, *(source_track(str(i), source_metadata={}) for i in range(55))
+    )
+    worker = api.app.state.migration_worker
+    with worker.write() as session:
+        session.get_one(Migration, mid).status = "WAITING_QUOTA"
+        for i, t in enumerate(session.scalars(select(Track).order_by(Track.id))):
+            session.add(
+                Match(
+                    migration_id=mid,
+                    track_id=t.id,
+                    status="REVIEW_REQUIRED",
+                    manually_selected=i == 0,
+                    pending_spotify_id=CACHED_ID if i == 1 else None,
+                    reasons=["explicit_unknown"],
+                    candidates=[wire(CACHED_ID)],
+                )
+            )
+            if i == 2:
+                session.add(
+                    SearchQueue(
+                        migration_id=mid,
+                        track_id=t.id,
+                        pass_number=2,
+                        attempts=1,
+                        cursor={},
+                    )
+                )
+    calls = []
+
+    def read(token, ids):
+        calls.append(ids)
+        return {
+            key: Mock(
+                explicit=False,
+                content_warning="explicit",
+                duration_ms=185000,
+                isrc=None,
+            )
+            for key in ids
+        }
+
+    monkeypatch.setattr(yandex, "read_source_tracks", read)
+    url = f"/api/migrations/{mid}/explicit"
+    view = api.post(url + "/refresh").json()
+    assert view["total"] == 52 and view["known"] == 0
+    assert list(map(len, calls)) == [50, 2]
+    assert set(calls[0] + calls[1]) == set(map(str, range(3, 55)))
+    with worker.write() as session:
+        session.get_one(Migration, mid).confirmed_import = {"confirmed": True}
+    assert api.post(url + "/refresh").status_code == 409
+    assert len(calls) == 2

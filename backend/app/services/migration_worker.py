@@ -115,7 +115,7 @@ class MigrationWorker:
             }:
                 return
             columns = schema.get_columns("migrations")
-            if "like_sync" not in {c["name"] for c in columns}:
+            if not {"like_sync", "explicit_review"} <= {c["name"] for c in columns}:
                 return
             import_columns = schema.get_columns("import_items")
             playlist_columns = schema.get_columns("playlists")
