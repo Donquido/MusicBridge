@@ -167,6 +167,9 @@ class PlaylistItem(Base):
     __tablename__ = "playlist_items"
     __table_args__ = (
         UniqueConstraint("playlist_id", "position", name="uq_playlist_items_position"),
+        Index(
+            "ix_playlist_items_track_available", "track_id", "available", "playlist_id"
+        ),
         CheckConstraint("position >= 0", name="ck_playlist_items_position"),
     )
 

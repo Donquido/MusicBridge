@@ -346,8 +346,8 @@ class MigrationWorker:
                 reference = item.pending_spotify_id
                 version = item.decision_version
                 source = source_track(session.get_one(Track, item.track_id))
-            if not self._begin_track(mid, item.track_id):
-                return False
+            with self.write() as session:
+                self._begin_track(session, mid, item.track_id)
             try:
                 with meter_spotify(self.engine, mid, manual=True):
                     candidate = read_reference(
@@ -390,15 +390,16 @@ class MigrationWorker:
                     )
                 job.rate_limit_retried = False
 
-    def _begin_track(self, migration_id: int, track_id: int) -> bool:
+    def _begin_track(
+        self, session: Session, migration_id: int, track_id: int
+    ) -> Migration:
         if self._stop.is_set():
-            return False
-        with self.write() as session:
-            migration = session.get_one(Migration, migration_id)
-            if migration.status != "MATCHING":
-                return False
-            migration.current_track_id = track_id
-            return True
+            raise WorkInterrupted
+        migration = session.get_one(Migration, migration_id)
+        if migration.status != "MATCHING":
+            raise WorkInterrupted
+        migration.current_track_id = track_id
+        return migration
 
     def _next(self) -> tuple[Migration | None, float | None]:
         with self.write() as session:
@@ -479,9 +480,7 @@ class MigrationWorker:
                         migration_id,
                         max_attempts=self.settings.match_max_search_attempts,
                         thresholds=self.settings.match_thresholds,
-                        begin_track=lambda track_id: self._begin_track(
-                            migration_id, track_id
-                        ),
+                        begin_track=self._begin_track,
                         write=self.write,
                         record_stop=lambda session, error: self._record_failure(
                             session, migration_id, error.code, error.retry_after

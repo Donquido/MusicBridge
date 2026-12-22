@@ -3,6 +3,7 @@ import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic, sleep, time
@@ -14,7 +15,7 @@ from alembic import command
 from alembic.config import Config
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import MetaData, Table, inspect, select
+from sqlalchemy import MetaData, Table, event, inspect, select
 from sqlalchemy.orm import Session
 
 from app.database.engine import create_database_engine
@@ -948,7 +949,7 @@ def test_usage_upgrade_preserves_waiting_snapshot(
         finally:
             destination.close()
     original = backup.read_bytes()
-    assert rehearse(backup) == ("0008", "0016")
+    assert rehearse(backup) == ("0008", "0017")
     assert backup.read_bytes() == original
     command.upgrade(config, "head")
     with Session(engine) as session:
@@ -1925,3 +1926,98 @@ def test_pause_during_extended_page_preserves_manual_choice(
     assert result["manually_selected"] and result["target_track_id"] == CACHED_ID
     assert result["version"] == saved.json()["version"]
     assert upstream.call_count == 2
+
+
+def test_one_request_cold_search_commits_before_http_and_keeps_usage(
+    api, upstream, wait_for_migration
+):
+    mid, _ = two_pass_snapshot(
+        api, *(source_track(str(n), isrc=f"USAAA26{n:05}") for n in range(4))
+    )
+    engine = api.app.state.database_engine
+    commits = []
+    checkpoints = []
+
+    def committed(_conn):
+        commits.append(None)
+
+    def lookup(request):
+        isrc = request.url.params["q"].removeprefix("isrc:")
+        # A separate connection must see the current track and reservation together.
+        with Session(engine) as session:
+            current = session.get_one(Migration, mid).current_track_id
+            row = session.get_one(SearchQueue, (mid, current))
+            checkpoints.append(
+                (len(commits), session.get_one(Track, current).isrc, row.attempts)
+            )
+        return page(wire(isrc.rjust(22, "0"), external_ids={"isrc": isrc}))
+
+    upstream.side_effect = lookup
+    event.listen(engine, "commit", committed)
+    try:
+        assert start_and_review(api, mid, wait_for_migration)["counts"] == {
+            "MATCHED": 4
+        }
+    finally:
+        event.remove(engine, "commit", committed)
+    assert [(isrc, attempts) for _, isrc, attempts in checkpoints] == [
+        (f"USAAA26{n:05}", 1) for n in range(4)
+    ]
+    assert all(0 < b[0] - a[0] <= 3 for a, b in pairwise(checkpoints))
+    stats = api.get(f"/api/migrations/{mid}/progress").json()["spotify_usage"]
+    assert stats["total"] == stats["searched_tracks"] == 4
+
+
+def test_pausing_before_inline_retry_preserves_reservation(
+    api, upstream, wait_for_migration, monkeypatch
+):
+    mid, lists = two_pass_snapshot(api, source_track())
+    url = f"/api/migrations/{mid}"
+    started, release = Event(), Event()
+
+    def backoff(_delay):
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(spotify, "sleep", backoff)
+    upstream.side_effect = [httpx.Response(503), page(wire(CACHED_ID))]
+    assert api.post(url + "/start").status_code == 202
+    try:
+        assert started.wait(3)
+        assert api.post(url + "/pause").status_code == 200
+    finally:
+        release.set()
+    api.app.state.migration_worker.wait_for_migrations({mid})
+    assert upstream.call_count == 1
+    with Session(api.app.state.database_engine) as session:
+        assert session.scalars(select(SearchQueue)).one().attempts == 1
+    assert api.get(url + "/progress").json()["spotify_usage"]["total"] == 1
+    assert api.post(url + "/resume").status_code == 202
+    wait_for_migration(api, mid, "AWAITING_REVIEW")
+    assert results(api, mid, lists[0])[0]["match"]["search_attempts"] == 2
+    assert upstream.call_count == 2
+
+
+def test_batch_availability_is_scoped_to_migration_and_includes_repeats(
+    api, upstream, wait_for_migration
+):
+    mid, lists = two_pass_snapshot(api, source_track(), source_track("22"))
+    with api.app.state.migration_worker.write() as session:
+        # Only the second occurrence in the other collection is playable.
+        for item in session.scalars(select(PlaylistItem)):
+            item.available = item.playlist_id == lists[1] and item.position == 1
+    upstream.side_effect = [page(wire(CACHED_ID))]
+    assert start_and_review(api, mid, wait_for_migration)["counts"] == {
+        "MATCHED": 1,
+        "UNAVAILABLE": 1,
+    }
+    again, pid = repeat_collection(api)
+    with api.app.state.migration_worker.write() as session:
+        for item in session.scalars(
+            select(PlaylistItem).where(PlaylistItem.playlist_id == pid)
+        ):
+            item.available = False
+    assert start_and_review(api, again, wait_for_migration)["counts"] == {
+        "UNAVAILABLE": 2
+    }
+    assert upstream.call_count == 1

@@ -97,10 +97,16 @@ def forget(session: Session, job: Migration, track: Track) -> None:
 
 
 def remember(
-    session: Session, match: Match, track: Track, thresholds: MatchThresholds
+    session: Session,
+    match: Match,
+    track: Track,
+    thresholds: MatchThresholds,
+    *,
+    job: Migration | None = None,
 ) -> None:
     candidate = selected(match)
-    job = session.get_one(Migration, match.migration_id)
+    if job is None:
+        job = session.get_one(Migration, match.migration_id)
     if not candidate:
         # A manual selection with unconfirmed playability must not leave the
         # previous automatic choice in force for a later migration.
@@ -123,12 +129,12 @@ def remember(
 
 def reuse(
     session: Session,
-    mid: int,
+    job: Migration,
     track: Track,
     thresholds: MatchThresholds,
     available: bool,
 ) -> bool:
-    job = session.get_one(Migration, mid)
+    mid = job.id
     row = session.get(MatchCache, key(job, track))
     if row is None:
         return False
