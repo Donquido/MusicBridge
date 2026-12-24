@@ -52,3 +52,16 @@ for ext, types in [("js", {"application/javascript", "text/javascript"}), ("css"
     assert mime in types and data.strip(), f"Invalid {ext} asset"
 print("Health, HTML, JavaScript and CSS passed")
 PY
+
+# Only the trusted main job supplies an export directory. Never commit the
+# running container: it has a temporary key and a migrated test database.
+if [[ -n "${1:-}" ]]; then
+  mkdir "$1"
+  docker image save -o "$1/image.tar" "$image"
+  (
+    cd "$1"
+    sha256sum image.tar > image.sha256
+    docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RootFS.Layers}}' "$image" > identity
+    printf '%s\n' "$image" > tag
+  )
+fi

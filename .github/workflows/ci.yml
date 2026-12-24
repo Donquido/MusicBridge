@@ -122,6 +122,11 @@ jobs:
           if-no-files-found: ignore
 
   docker:
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      checksum: ${{ steps.export.outputs.checksum }}
+      identity: ${{ steps.export.outputs.identity }}
+      tag: ${{ steps.export.outputs.tag }}
     name: Docker
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -131,4 +136,57 @@ jobs:
           persist-credentials: false
 
       - name: Build and smoke test the final image
-        run: bash .github/docker-smoke.sh
+        id: export
+        env:
+          EXPORT_IMAGE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Donquido/MusicBridge' }}
+        run: |
+          if [[ "$EXPORT_IMAGE" != true ]]; then
+            bash .github/docker-smoke.sh
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/tested-image"
+          bash .github/docker-smoke.sh "$dir"
+          {
+            echo "checksum=$(cat "$dir/image.sha256")"
+            echo "identity=$(cat "$dir/identity")"
+            echo "tag=$(cat "$dir/tag")"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: steps.export.outputs.checksum != ''
+        with:
+          name: tested-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tested-image/image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-image:
+    name: Verify image transfer
+    needs: [backend, frontend, playwright, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Donquido/MusicBridge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.docker.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/received
+
+      - name: Verify archive, image ID, platform and ordered layers
+        working-directory: ${{ runner.temp }}/received
+        env:
+          CHECKSUM: ${{ needs.docker.outputs.checksum }}
+          IDENTITY: ${{ needs.docker.outputs.identity }}
+          IMAGE: ${{ needs.docker.outputs.tag }}
+        run: |
+          printf '%s\n' "$CHECKSUM" | sha256sum --check --strict -
+          docker image load --input image.tar
+          actual=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RootFS.Layers}}' "$IMAGE")
+          if [[ "$actual" != "$IDENTITY" ]]; then
+            echo "::error::Loaded image differs from the smoke-tested image"
+            exit 1
+          fi
+          echo "Verified ${actual%% *} for $GITHUB_SHA"
