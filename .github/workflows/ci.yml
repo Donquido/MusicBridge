@@ -220,7 +220,8 @@ jobs:
         run: |
           tag="sha-$GITHUB_SHA"
           docker image tag "$IMAGE" "$REPOSITORY:$tag"
-          docker image push "$REPOSITORY:$tag" | tee "$RUNNER_TEMP/push.log"
+          platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")
+          docker image push --platform "$platform" "$REPOSITORY:$tag" | tee "$RUNNER_TEMP/push.log"
           digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing or ambiguous push digest"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
