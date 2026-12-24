@@ -1,8 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("intentional CI failure to verify the Playwright artifact", async ({
-  page,
-}) => {
+test("verify branch protection after fixing CI", async ({ page }) => {
   await page.setContent("<title>MusicBridge</title>");
-  expect(await page.title()).toBe("Intentional CI failure");
+  await expect(page).toHaveTitle("MusicBridge");
 });
