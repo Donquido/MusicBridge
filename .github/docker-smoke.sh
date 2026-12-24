@@ -19,7 +19,8 @@ if [[ -n "${1:-}" ]]; then
     --label "org.opencontainers.image.created=$(date -u +%FT%TZ)"
   )
 fi
-docker build "${labels[@]}" -t "$image" .
+# GitHub signs the pushed manifest separately with actions/attest.
+docker build --provenance=false "${labels[@]}" -t "$image" .
 trap cleanup EXIT
 export ENCRYPTION_KEY
 ENCRYPTION_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32) + "=")')
