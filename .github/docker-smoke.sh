@@ -10,7 +10,16 @@ cleanup() {
   docker image rm "$image" >/dev/null
 }
 
-docker build -t "$image" .
+labels=()
+if [[ -n "${1:-}" ]]; then
+  [[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full Git SHA" >&2; exit 1; }
+  labels=(
+    --label "org.opencontainers.image.source=https://github.com/Donquido/MusicBridge"
+    --label "org.opencontainers.image.revision=$GITHUB_SHA"
+    --label "org.opencontainers.image.created=$(date -u +%FT%TZ)"
+  )
+fi
+docker build "${labels[@]}" -t "$image" .
 trap cleanup EXIT
 export ENCRYPTION_KEY
 ENCRYPTION_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32) + "=")')
