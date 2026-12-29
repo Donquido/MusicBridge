@@ -117,7 +117,15 @@ export function MatchReviewDialog({
   const [feedback, setFeedback] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [atEnd, setAtEnd] = useState(false);
+  // Keeps a double click from also choosing on the track that follows.
+  const [settling, setSettling] = useState(false);
   const current = detail?.id === matchId ? detail : null;
+
+  useEffect(() => {
+    if (!settling || !current) return;
+    const timer = setTimeout(() => setSettling(false), 500);
+    return () => clearTimeout(timer);
+  }, [settling, current]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -137,6 +145,7 @@ export function MatchReviewDialog({
   async function change(
     operation: () => Promise<MatchDetail>,
     message: string | ((updated: MatchDetail) => string),
+    selecting = false,
   ) {
     if (busy) return;
     setError("");
@@ -147,6 +156,16 @@ export function MatchReviewDialog({
       setDetail(updated);
       setFeedback(typeof message === "string" ? message : message(updated));
       onChanged(updated.track.id);
+      // A link queued for a later check is not a finished choice yet.
+      if (
+        selecting &&
+        updated.status === "MATCHED" &&
+        !updated.pending_spotify_id
+      )
+        await advance(
+          updated.track.id,
+          `Выбран трек для «${updated.track.title}».`,
+        );
     } catch (failure) {
       if (
         failure instanceof ApiRequestError &&
@@ -161,26 +180,32 @@ export function MatchReviewDialog({
     }
   }
 
+  async function advance(trackId: number, done = "") {
+    const result = await reviewApi.tracks(migrationId, {
+      status: "attention",
+      limit: 1,
+      after_track_id: trackId,
+    });
+    const nextId = result.items[0]?.match?.id;
+    if (nextId) {
+      setQuery("");
+      setReference("");
+      setFeedback(done);
+      if (done) setSettling(true);
+      setMatchId(nextId);
+    } else {
+      setAtEnd(true);
+      setFeedback(`${done} Дальше по списку треков для проверки нет.`.trim());
+    }
+  }
+
   async function next() {
     if (!current || busy) return;
     setError("");
     setFeedback("");
     setBusy(true);
     try {
-      const result = await reviewApi.tracks(migrationId, {
-        status: "attention",
-        limit: 1,
-        after_track_id: current.track.id,
-      });
-      const nextId = result.items[0]?.match?.id;
-      if (nextId) {
-        setQuery("");
-        setReference("");
-        setMatchId(nextId);
-      } else {
-        setAtEnd(true);
-        setFeedback("Дальше по списку треков для проверки нет.");
-      }
+      await advance(current.track.id);
     } catch (failure) {
       setError(asMessage(failure));
     } finally {
@@ -215,6 +240,7 @@ export function MatchReviewDialog({
         updated.pending_spotify_id
           ? "Ссылка сохранена. Проверим её после возобновления поиска."
           : "Трек выбран.",
+      true,
     );
   }
 
@@ -286,7 +312,7 @@ export function MatchReviewDialog({
                       key={candidate.id}
                       candidate={candidate}
                       selected={current.target_track_id === candidate.id}
-                      disabled={busy}
+                      disabled={busy || settling}
                       offline={offline}
                       editable={editable}
                       onChoose={() =>
@@ -298,6 +324,7 @@ export function MatchReviewDialog({
                               candidate_id: candidate.id,
                             }),
                           "Кандидат выбран.",
+                          true,
                         )
                       }
                     />

@@ -483,7 +483,15 @@ test("reviews visible candidates, changes the query, selects a candidate and adv
   await dialog.getByRole("button", { name: "Найти", exact: true }).click();
   await expect(dialog.getByText("Новый результат поиска")).toBeVisible();
   await dialog.getByRole("button", { name: "Выбрать", exact: true }).click();
-  await expect(dialog.getByText("Кандидат выбран.")).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Трек без совпадения" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("Выбран трек для «Спорный трек»."),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await page.getByLabel("Статус").selectOption("all");
+  await page.getByRole("button", { name: "Изменить Спорный трек" }).click();
   await dialog.getByRole("button", { name: "Удалить из кеша" }).click();
   await expect(dialog.getByText(/Кеш этого трека очищен/)).toBeVisible();
   await dialog.getByRole("button", { name: "Следующий для проверки" }).click();
@@ -494,10 +502,13 @@ test("reviews visible candidates, changes the query, selects a candidate and adv
     .getByLabel("Ссылка или URI Spotify")
     .fill(`spotify:track:${linked}`);
   await dialog.getByRole("button", { name: "Выбрать по ссылке" }).click();
-  await expect(dialog.getByText("Трек выбран.")).toBeVisible();
+  await expect(
+    dialog.getByText(/Дальше по списку треков для проверки нет/),
+  ).toBeVisible();
   await dialog.getByRole("button", { name: "Пропустить трек" }).click();
   await expect(dialog.getByText("Трек пропущен.")).toBeVisible();
   await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await page.getByLabel("Статус").selectOption("attention");
   await expect(
     page.getByText("Треков, требующих внимания, нет."),
   ).toBeVisible();
@@ -690,7 +701,9 @@ test("compares repeats and gaps and recomputes order after a manual choice", asy
     .getByRole("button", { name: "Выбрать", exact: true })
     .first()
     .click();
-  await expect(dialog.getByText("Кандидат выбран.")).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Трек без совпадения" }),
+  ).toBeVisible();
   await dialog.getByRole("button", { name: "Закрыть" }).click();
   await expect(order.getByText(/Одно решение/)).toBeVisible();
   await expect(
@@ -985,4 +998,65 @@ test("explicit review keeps legacy suggestions out of bulk approval", async ({
     page.getByText("Отменить последнее подтверждение (1)"),
   ).toBeVisible();
   expect(body).toEqual({ token: "v1", ids: [1] });
+});
+
+const chooseFirst = (page: Page) =>
+  page
+    .getByRole("dialog", { name: "Проверка трека" })
+    .getByRole("button", { name: "Выбрать", exact: true })
+    .first();
+
+test("moves to the next track after a choice without choosing on it", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page, true);
+  // The following track has candidates under the same pointer position.
+  await page.route("**/api/matches/102", (route) =>
+    route.fulfill({
+      json: { ...second, candidates: [baseCandidate] },
+    }),
+  );
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  const dialog = page.getByRole("dialog", { name: "Проверка трека" });
+  await chooseFirst(page).dblclick();
+  await expect(
+    dialog.getByRole("heading", { name: "Трек без совпадения" }),
+  ).toBeVisible();
+  await expect(chooseFirst(page)).toBeDisabled();
+  await expect(chooseFirst(page)).toBeEnabled();
+  expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+});
+
+test("stays on the track when saving fails", async ({ page }) => {
+  await mockReview(page);
+  await page.route("**/api/matches/101", async (route) => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    await route.fulfill({
+      status: 500,
+      json: { error: { code: "internal_error" } },
+    });
+  });
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  const dialog = page.getByRole("dialog", { name: "Проверка трека" });
+  await chooseFirst(page).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Спорный трек" }),
+  ).toBeVisible();
+});
+
+test("moves on after a local choice without Spotify requests", async ({
+  page,
+}) => {
+  const { calls } = await mockReview(page, false, true);
+  await page.goto(reviewUrl);
+  await page.getByRole("button", { name: "Проверить Спорный трек" }).click();
+  await chooseFirst(page).click();
+  await expect(
+    page.getByRole("heading", { name: "Трек без совпадения" }),
+  ).toBeVisible();
+  expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+  expect(calls.some((c) => c.method === "POST")).toBeFalsy();
 });
