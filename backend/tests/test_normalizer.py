@@ -190,3 +190,60 @@ def test_missing_metadata_remains_missing() -> None:
     assert track.original.title is None
     assert track.original.artists is None
     assert track.original.explicit is None
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "feat. Guest",
+        "Prod. by Someone",
+        "PROD SOMEONE",
+        "из фильма «Пример»",
+        "из сериала «Пример». Сезон 2",
+        'From "Example 2" Soundtrack',
+        "Страна на «Евровидении-2021»",
+        "Some Band cover",
+    ],
+)
+def test_release_notes_in_the_version_field_are_not_a_version(version: str) -> None:
+    track = normalize_track(title="Song", artists=["Main", "Guest"], version=version)
+    assert track.version_labels == ()
+    assert track.versions == set()
+
+
+def test_keeps_the_real_version_next_to_credits() -> None:
+    track = normalize_track(
+        title="Song", artists=["Main"], version="Radio Edit; feat. Guest"
+    )
+    assert track.version_labels == ("radio edit",)
+    assert track.versions == {Version.RADIO_EDIT}
+    assert track.artists == ("guest", "main")
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Song - Prod. Someone",
+        "Song (prod. by Someone)",
+        "Song (feat. Guest) - Prod. Someone",
+        "Song [prod. by Someone]",
+        'Song - From "Example" Soundtrack',
+    ],
+)
+def test_strips_credits_and_soundtrack_notes_from_titles(title: str) -> None:
+    assert normalize_track(title=title, artists=["Main"]).title == "song"
+
+
+@pytest.mark.parametrize(
+    "title", ["Product (Production)", "Song - From Me", "Prod", "Из фильма"]
+)
+def test_keeps_ordinary_title_words(title: str) -> None:
+    assert normalize_track(title=title).title == title.casefold()
+
+
+def test_reads_hardstyle_from_both_places() -> None:
+    title = normalize_track(title="Song - Hardstyle")
+    field = normalize_track(title="Song", version="Hardstyle")
+    assert title.title == field.title == "song"
+    assert title.version_labels == field.version_labels == ("hardstyle",)
+    assert title.versions == {Version.HARDSTYLE}
