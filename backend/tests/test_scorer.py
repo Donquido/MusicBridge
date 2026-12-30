@@ -354,3 +354,36 @@ def test_unknown_explicit_flag_excludes_version_weight_and_prevents_auto_selecti
     assert version.score is None and version.effective_weight == 0
     assert result.status == MatchStatus.REVIEW_REQUIRED
     assert "explicit_unknown" in result.reasons
+
+
+@pytest.mark.parametrize(
+    ("source_version", "title", "conflict"),
+    [
+        ("Prod. by Alpha", "Song", False),
+        (None, "Song - Prod. Alpha", False),
+        ("prod. Alpha & Beta", "Song (prod. by Beta, Alpha)", False),
+        ("Prod. by Alpha", "Song - Prod. Gamma", True),
+        ("feat. Guest", "Song (feat. Guest)", False),
+        ("из фильма «Пример»", "Song", False),
+        ("Hardstyle", "Song - Hardstyle", False),
+        ("Hardstyle", "Song", True),
+        ("Live", "Song", True),
+    ],
+)
+def test_credits_do_not_conflict_but_versions_do(
+    source_version: str | None, title: str, conflict: bool
+) -> None:
+    def track(name: str, version: str | None = None) -> MatchTrack:
+        return MatchTrack(
+            normalize_track(
+                title=name,
+                artists=["Main", "Guest"],
+                duration=180_000,
+                version=version,
+            )
+        )
+
+    assessment = score_candidate(
+        track("Song", source_version), Candidate("id", track(title), True)
+    )
+    assert ("version_conflict" in assessment.auto_blockers) is conflict

@@ -135,9 +135,16 @@ def _version_score(left: NormalizedTrack, right: NormalizedTrack) -> int | None:
         left.original.explicit is not None and right.original.explicit is not None
     )
     differing_flags = left.versions ^ right.versions
+    other_producers = set(right.producers)
     if (
         differing_flags - {Version.EXPLICIT}
         or labels != other_labels
+        # A missing credit proves nothing, two unrelated ones do.
+        or (
+            left.producers
+            and other_producers
+            and not other_producers.intersection(left.producers)
+        )
         or (explicit_known and left.original.explicit != right.original.explicit)
     ):
         return 0

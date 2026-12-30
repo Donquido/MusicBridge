@@ -122,6 +122,7 @@ const versionLabels: Record<string, string> = {
   radio_edit: "Радиоверсия",
   extended_mix: "Расширенная",
   sped_up: "Ускоренная",
+  hardstyle: "Hardstyle",
   slowed: "Замедленная",
   demo: "Демо",
   cover: "Кавер",
